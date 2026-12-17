@@ -1,0 +1,91 @@
+# 多模型工具调用的兼容设计与异常清单
+
+核对日期为 2026-12-17。设计对象是 Java SSE 消费模块，Helm 工作流是第一个接入方。协议只覆盖函数工具。以下将官方约定、上游实现、用户报障与本项目对策分别列出。社区报告可以证明有人观察到对应现象，不能确定故障归属或平均发生率。
+
+## 一次请求的生命周期
+
+~~~mermaid
+flowchart LR
+    A[本轮工具白名单] --> B[创建 ToolCallStream]
+    C[HTTP 字节流] --> D[SSE 分帧]
+    D --> B
+    E[已有 SSE 客户端的 data] --> B
+    B --> F[Chat 或 Responses 事件]
+    F --> G[原生调用分组]
+    F --> H[正文增量识别]
+    H --> I[可展示的正文]
+    H --> J[隔离的正文候选]
+    G --> K[终态校验与对照]
+    J --> K
+    K --> L[原生调用或纯文本]
+    K --> M[仅候选，待复核]
+    K --> N[异常，停止派发]
+    M --> O[可选独立复核一次]
+    O --> P[名称和参数逐项一致]
+    P --> Q[业务授权及整批参数校验]
+    L -->|原生调用| Q
+    Q --> R[调用工具并按原生 ID 回填]
+~~~
+
+1. 用户模块负责请求、身份、取消、超时、下游积压和执行。组件只消费本轮响应，入口见 [ToolCallStream](../src/main/java/dev/toolcall/compat/ToolCallStream.java)。同一个实例不处理多个请求，不跨轮复用。
+2. [Sse](../src/main/java/dev/toolcall/compat/Sse.java) 按 [WHATWG SSE 规范](https://html.spec.whatwg.org/multipage/server-sent-events.html#event-stream-interpretation) 处理 UTF-8 与事件边界。网络字节块可能切断字符，data 行也可以有多条。正文扫描发生在外层 JSON 解码之后。已有 SSE 库可跳过这层。
+3. [ChatFrames](../src/main/java/dev/toolcall/compat/ChatFrames.java) 只接受第 0 个选择，按 `tool_calls[].index` 聚合名称、调用 ID 和参数。兼容后续空 ID，非空 ID 矛盾时拒绝。索引缺失时仅在 ID 可定位或唯一的第 0 项无歧义时接受。没有完整 ID 或名称不派发。`finish_reason` 与 `[DONE]` 都须出现。`stop` 携带完整原生调用时会规范化并记录 `STOP_WITH_CALLS`。
+4. [ResponseFrames](../src/main/java/dev/toolcall/compat/ResponseFrames.java) 按 `output_index` 聚合，交叉核对 `item_id`、`call_id`、输出项、参数和消息快照。`done` 只核对完整值，不把它当作额外增量拼接。一次调用完成不代表整轮成功，只有 `response.completed` 且最终状态正常才提交。保留原始 reasoning 项用于续传。
+5. [ContentFilter](../src/main/java/dev/toolcall/compat/ContentFilter.java) 同时扫描整个正文。遇到标记前缀，先放行它前面的连续文本。失败后向前推进一个字符，保留新起点可能组成的标记。例如 `<<to` 中第一个小于号可放行，第二个不能丢。匹配成功后分别交给 [XmlCapture](../src/main/java/dev/toolcall/compat/XmlCapture.java) 或 [Capture](../src/main/java/dev/toolcall/compat/Capture.java)。同片的剩余内容继续扫描。
+6. 通过协议终态后，正文候选与原生调用一一核对。能对应的镜像只保留原生派发路径。额外或不一致的候选阻断整轮。没有原生调用时，只返回 `REVIEW`。异常标记和未闭合结构不会变成一次成功的空答复。
+7. 宿主先检查整批参数再调用任何业务服务。[ArgumentChecks](../src/main/java/dev/toolcall/compat/ArgumentChecks.java) 提供常见结构约束。实际执行必须再核对用户权限、工具作用域、完整参数规则、业务幂等和操作结果。一个合法 JSON 对象可能是示例、历史回显或未获授权的操作。
+
+## 三家的异常和证据
+
+| 来源与证据层次 | 可以确认的现象 | 本项目处理 |
+|---|---|---|
+| [百炼 Function Calling 文档](https://help.aliyun.com/zh/model-studio/qwen-function-calling)，[OpenMausBot #4947](https://github.com/milind-soni/OpenMausBot/issues/4947)，2026-11-08，阿里云 Token Plan 兼容入口用户报障 | 并行工具可能分片返回，部分续片带空字符串 ID | 按索引分组。空串不覆盖已见 ID，空 ID 不能凭空补造 |
+| [Qwen Code #8037](https://github.com/QwenLM/qwen-code/pull/8037)，2026-07-31 合并，[#13437](https://github.com/QwenLM/qwen-code/pull/13437)，2026-10-06 合并 | 客户端增加了 `invoke` 与 `function=` 两种 XML 的正文恢复逻辑 | 支持两种参数语法、裸标签和外层包装，恢复为待审核候选 |
+| [Qwen Code #10692](https://github.com/QwenLM/qwen-code/issues/10692)，受控本机服务复现，[Harnessix #40](https://github.com/carrie1988/Harnessix/issues/40)，百炼用户报告 | 旧解析器遗漏另一种 XML，业务可能把请求提前标为完成 | 流式阶段隔离，正常结尾也检查正文。未确认的候选不能计作业务完成 |
+| [Qwen Code #8207](https://github.com/QwenLM/qwen-code/issues/8207)，应用报告 | 只输出参数数组，没有可信的外层函数身份 | 支持显式 `name + arguments` 的对象或数组，不猜测缺失的父工具。没有调用形状的业务 JSON 保留为正文 |
+| [DeepSeek 官方 Tool Calls](https://api-docs.deepseek.com/guides/tool_calls/) 和 [Thinking Mode](https://api-docs.deepseek.com/guides/thinking_mode/) | 带工具多轮请求需要保留适用的 `reasoning_content` | 独立拼接，在终态中留给宿主续传，不发给正文回调 |
+| [DeepSeek-V3 #1244](https://github.com/deepseek-ai/DeepSeek-V3/issues/1244)，2026-04-24，提交者自述直连官方 API | `finish_reason=stop` 且正文后附函数名和 JSON | 识别登记过的名称紧邻对象或对象圆括号形式，不把普通英文函数提及当成调用 |
+| [Command Code #909](https://github.com/CommandCodeAI/command-code/issues/909)，第三方兼容入口，[vLLM #73872](https://github.com/vllm-project/vllm/issues/73872)，自部署 | DSML 单竖线、双竖线、残缺参数和孤立结束标签，可能与原生调用并存 | 支持列出的 DSML 形式及字符串类型标记。无法还原完整调用时拒绝，不能由这些样本推断官方 API 故障率 |
+| [OpenAI Chat 流事件](https://developers.openai.com/api/reference/resources/chat/subresources/completions/streaming-events/) | 计费末帧可有空 choices，工具参数可能不是有效 JSON | 单独合并 usage，拒绝重复键、尾随值、非对象、截断、长度超限或非允许工具 |
+| [OpenAI Function Calling](https://developers.openai.com/api/docs/guides/function-calling/) 和 [流式输出](https://developers.openai.com/api/docs/guides/streaming-responses/) | 事件项 ID 与回填调用 ID 不同，增量与快照分层 | 对照事件和终态，保留原生 `call_id`。拒绝消息、失败、中断、冲突均不能派发 |
+| [openai-python #3472](https://github.com/openai/openai-python/issues/3472)，2026-07-05，SDK 用户报障 | 推送的参数 done 事件可缺少 SDK 预期的 `name` | 复用此前声明并核对最终名称，不依赖该事件单独提供名字 |
+
+### 从 Qwen Code 借鉴了哪些做法
+
+核对了 [固定提交的 XML 解析器](https://github.com/QwenLM/qwen-code/blob/2ee56ab41b23b7f52d4753c8c4578aae79b93cba/packages/core/src/core/xml-tool-call-fallback.ts) 和两次合并记录。上游的做法包括保护代码围栏和示例，精确删除已匹配区间，区分结构化参数和普通标量，保留缩进，并且优先采用原生调用。这里用 Java 独立实现，没有复制上游 TypeScript。
+
+本组件在流结束前就拦截疑似结构。它不把正文直接转换成可执行调用。支持行内反引号、行首反引号或波浪线围栏、`<example ...>` 示例。没有实现完整 Markdown 和 XML 规范。特意未启用通用 XML 解析、外部实体展开或参数表达式执行。
+
+### 正文格式举例
+
+~~~text
+<tool_call>{"name":"lookup","arguments":{"id":"0007"}}</tool_call>
+<tool_call><function=lookup><parameter=id>0007</parameter></function></tool_call>
+<invoke name="lookup"><parameter name="id">0007</parameter></invoke>
+<｜DSML｜ calls><｜DSML｜ invoke name="lookup"><｜DSML｜ parameter name="id" string="true">0007</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>
+lookup{"id":"0007"}
+lookup({"id":"0007"})
+[{"name":"lookup","arguments":{"id":"0007"}}]
+~~~
+
+## 失败行为与已知边界
+
+| 情形 | 返回或行为 |
+|---|---|
+| 只有完整正文候选 | `REVIEW`，不能伪造原生 ID。可另行请求一次原生复核 |
+| 参数不完整、重复键、非对象 | `BAD_ARGUMENTS` 或 `PARTIAL_MARKUP`，整轮不派发 |
+| 流结束过早、缺少原生终态、HTTP 失败 | `INCOMPLETE`、`UPSTREAM` 或底层 I/O 异常，丢弃实例。业务结果未知时不自动重发 |
+| 同轮同 ID 重复、ID 矛盾、终态改写 | `BAD_ID` 或 `CONFLICT`，不从两个矛盾值中任选一个 |
+| 同名同参数、不同原生 ID | 保留两个声明。业务层按操作身份判断是否为重复意图 |
+| 内容截断、拒绝或过大 | `FINISH_REASON`、`REFUSAL` 或 `LIMIT` |
+| 参数和代码示例 | JSON 中的字面结束标签不会提前结束收集。XML 参数中出现同名结束字面量时，需上游按协议转义 |
+| 上游没有可区分的标签，如只有自然语言指令 | 不能可靠还原。无法从文本单独证明工具调用意图，不作语义猜测 |
+
+单轮缓冲受 `Limits` 限制。普通中文可立即交给回调，某些普通英文开头、结构化 JSON 或与工具同名的函数写法仍可能暂存。对象/对象数组按结构收齐才决定是否属于工具候选，超过限制会报错。该设计适用于响应有限的一轮交互。流式展示始终是暂定值，只有通过终态检查后才能将结果提交到工作流。测试验证了固定样本的切分一致性，没有承诺所有厂商新语法、零额外 CPU 或零误判。
+
+## 验证入口
+
+- [ContentTest](../src/test/java/dev/toolcall/compat/ContentTest.java) 对 12 种格式逐个位置拆成两片，另做逐 UTF-16 单元切分。还包括普通文本、重叠前缀、文档示例、闭合符字面量和残片。
+- [ProtocolTest](../src/test/java/dev/toolcall/compat/ProtocolTest.java) 覆盖多路调用、终态、SSE 任意字节边界、严格 JSON、资源限制、并发隔离和独立复核。
+- [ResponsesTest](../src/test/java/dev/toolcall/compat/ResponsesTest.java) 覆盖参数 done 缺名、快照改写、拒绝、推理项续传及回填 ID。
+- 运行 `mvn test`。线上调用不在自动化测试中。[返回接入说明](../README.md)

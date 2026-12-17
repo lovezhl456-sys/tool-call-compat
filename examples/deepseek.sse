@@ -1,0 +1,8 @@
+data: {"choices":[{"index":0,"delta":{"content":"开始。<｜DSML｜ ca"}}]}
+
+data: {"choices":[{"index":0,"delta":{"content":"lls><｜DSML｜ invoke name=\"lookup\"><｜DSML｜ parameter name=\"id\" string=\"true\">0007"}}]}
+
+data: {"choices":[{"index":0,"delta":{"content":"</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"},"finish_reason":"stop"}]}
+
+data: [DONE]
+

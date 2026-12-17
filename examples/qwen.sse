@@ -1,0 +1,10 @@
+: keepalive
+
+data: {"choices":[{"index":0,"delta":{"role":"assistant","content":"开始查询。<to"}}]}
+
+data: {"choices":[{"index":0,"delta":{"content":"ol_call><function=lookup><parameter=id>0007</parameter>"}}]}
+
+data: {"choices":[{"index":0,"delta":{"content":"</function></tool_call>请稍候。"},"finish_reason":"stop"}]}
+
+data: [DONE]
+

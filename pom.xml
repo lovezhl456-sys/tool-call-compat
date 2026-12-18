@@ -3,12 +3,12 @@
   <modelVersion>4.0.0</modelVersion>
   <groupId>dev.toolcall</groupId>
   <artifactId>tool-call-compat</artifactId>
-  <version>0.1.0</version>
+  <version>0.1.1</version>
   <name>Tool Call Compat</name>
   <properties>
     <maven.compiler.release>21</maven.compiler.release>
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
-    <project.build.outputTimestamp>2026-12-17T00:00:00Z</project.build.outputTimestamp>
+    <project.build.outputTimestamp>2026-12-18T00:00:00Z</project.build.outputTimestamp>
   </properties>
   <dependencies>
     <dependency>
@@ -26,19 +26,24 @@
   <build>
     <plugins>
       <plugin>
-        <artifactId>maven-resources-plugin</artifactId><version>3.5.0</version>
+        <artifactId>maven-resources-plugin</artifactId>
+        <version>3.5.0</version>
       </plugin>
       <plugin>
-        <artifactId>maven-compiler-plugin</artifactId><version>3.16.0</version>
+        <artifactId>maven-compiler-plugin</artifactId>
+        <version>3.16.0</version>
       </plugin>
       <plugin>
-        <artifactId>maven-surefire-plugin</artifactId><version>3.6.1</version>
+        <artifactId>maven-surefire-plugin</artifactId>
+        <version>3.6.1</version>
       </plugin>
       <plugin>
-        <artifactId>maven-jar-plugin</artifactId><version>3.5.1</version>
+        <artifactId>maven-jar-plugin</artifactId>
+        <version>3.5.1</version>
       </plugin>
       <plugin>
-        <artifactId>maven-install-plugin</artifactId><version>3.2.0</version>
+        <artifactId>maven-install-plugin</artifactId>
+        <version>3.2.0</version>
       </plugin>
     </plugins>
   </build>

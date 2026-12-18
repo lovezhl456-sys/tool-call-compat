@@ -14,12 +14,15 @@ import java.util.Set;
 import java.util.function.Consumer;
 
 /**
- * 一次模型生成一个实例，按到达顺序单线程调用。回调只接收可展示的增量文本，
- * 业务提交须等到 finish 成功。该类不发送网络请求，不持有密钥，不执行工具。
+ * 一次模型生成一个实例，按到达顺序单线程调用。回调只接收暂定的正文增量，
+ * 仍可能含有用户数据。业务提交须等到终态校验成功。该类不发送网络请求，不持有密钥，不执行工具。
  */
 public final class ToolCallStream {
     public enum Protocol { CHAT, RESPONSES }
+
+    /** REVIEW 表示仅从正文恢复出候选。只有 NATIVE 提供原生调用 ID。 */
     public enum Kind { TEXT, NATIVE, REVIEW }
+
     public enum Code {
         PROTOCOL, INCOMPLETE, LIMIT, REFUSAL, UPSTREAM, FINISH_REASON,
         BAD_ID, BAD_ARGUMENTS, UNLISTED_TOOL, CONFLICT, PARTIAL_MARKUP
@@ -42,17 +45,21 @@ public final class ToolCallStream {
 
     /** 仅来自原生字段。调用者仍须做权限、完整参数 Schema 与幂等校验。 */
     public record Call(String id, String name, String arguments) {
-        @Override public String toString() { return "Call[redacted]"; }
+        @Override
+        public String toString() { return "Call[redacted]"; }
     }
 
     /** 正文恢复结果没有原生调用 ID，也不会被写回原生调用数组。 */
     public record Candidate(String format, String name, String arguments) {
-        @Override public String toString() { return "Candidate[" + format + "]"; }
+        // 公开构造器允许调用方自定义 format，摘要也不能直接输出该值。
+        @Override
+        public String toString() { return "Candidate[redacted]"; }
     }
 
     /**
-     * responseJson 为去掉泄漏片段后的同协议终态，可供调用方的适配器消费。
-     * 其中可能有 reasoning_content 或加密推理项，只限本轮续传，不要记录。
+     * responseJson 为同协议终态，命中的工具标记已从正文移除。
+     * 其中可能有工具参数、reasoning_content 或加密推理项，只限本轮续传。
+     * 摘要不会打印这些字段，但序列化整个结果会读取它们，不能当成脱敏日志。
      */
     public record Result(Kind kind, String text, List<Call> calls, List<Candidate> candidates,
                          Set<Notice> notices, String responseJson) {
@@ -61,63 +68,75 @@ public final class ToolCallStream {
             candidates = List.copyOf(candidates);
             notices = Set.copyOf(notices);
         }
-        @Override public String toString() {
+
+        @Override
+        public String toString() {
             return "Result[" + kind + ", calls=" + calls.size() + ", candidates=" + candidates.size() + "]";
         }
     }
 
+    /** 分别限制每轮输入字节数、单段工具内容的 UTF-16 长度和调用个数。 */
     public record Limits(int maxBytes, int maxFragmentChars, int maxCalls) {
         public static final Limits DEFAULT = new Limits(1024 * 1024, 64 * 1024, 32);
+
         public Limits {
-            if (maxBytes < 1 || maxFragmentChars < 1 || maxCalls < 1 || maxCalls > 1024)
+            if (maxBytes < 1 || maxFragmentChars < 1 || maxCalls < 1 || maxCalls > 1024) {
                 throw new IllegalArgumentException("limits");
+            }
         }
     }
+
+    /** 各协议自行识别终态，统一入口负责生命周期和派发前的交叉检查。 */
+    interface Frames {
+        void accept(ObjectNode event);
+        void onDoneMarker();
+        boolean complete();
+        ObjectNode finish();
+        void normalize(ObjectNode response, List<Call> calls, boolean streamed);
+    }
+
+    private enum State { NEW, STREAMING, CLOSED }
 
     final Set<String> tools;
     final Limits limits;
     final Set<Notice> notices = new LinkedHashSet<>();
-    private final Protocol protocol;
     private final ContentFilter filter;
-    private final ChatFrames chat;
-    private final ResponseFrames responses;
-    private boolean closed;
-    private boolean streamStarted;
-    private long bytes;
+    private final Frames frames;
+    private State state = State.NEW;
+    private long receivedBytes;
 
     public ToolCallStream(Protocol protocol, Set<String> tools, Consumer<String> onText) {
         this(protocol, tools, onText, Limits.DEFAULT);
     }
 
     public ToolCallStream(Protocol protocol, Set<String> tools, Consumer<String> onText, Limits limits) {
-        this.protocol = Objects.requireNonNull(protocol);
+        Objects.requireNonNull(protocol);
         this.tools = Set.copyOf(tools);
-        if (this.tools.size() > 1024 || this.tools.stream().anyMatch(s -> !s.matches("[a-zA-Z0-9_.:-]{1,128}")))
+        if (this.tools.size() > 1024 || this.tools.stream().anyMatch(s -> !s.matches("[a-zA-Z0-9_.:-]{1,128}"))) {
             throw new IllegalArgumentException("tool names");
+        }
         this.limits = Objects.requireNonNull(limits);
         filter = new ContentFilter(this, Objects.requireNonNull(onText));
-        chat = protocol == Protocol.CHAT ? new ChatFrames(this) : null;
-        responses = protocol == Protocol.RESPONSES ? new ResponseFrames(this) : null;
+        frames = switch (protocol) {
+            case CHAT -> new ChatFrames(this);
+            case RESPONSES -> new ResponseFrames(this);
+        };
     }
 
     /** 已有 SSE 模块从此处接入，一次传入完整事件的 data，保留 [DONE]。 */
     public void acceptData(String data) {
         checkOpen();
         try {
-            streamStarted = true;
-            account(data);
+            countBytes(data);
+            state = State.STREAMING;
             if (data.isBlank()) return; // 兼容使用空 data 作为保活的上游
             if (data.equals("[DONE]")) {
-                if (chat != null) chat.done();
-                else if (!responses.completed()) throw fail(Code.INCOMPLETE);
+                frames.onDoneMarker();
                 return;
             }
-            ObjectNode event = Json.object(data, Code.PROTOCOL);
-            if (event.hasNonNull("error")) throw fail(Code.UPSTREAM);
-            if (chat != null) chat.delta(event);
-            else responses.delta(event);
+            frames.accept(parseEnvelope(data));
         } catch (RuntimeException ex) {
-            closed = true;
+            state = State.CLOSED;
             throw ex;
         }
     }
@@ -125,9 +144,8 @@ public final class ToolCallStream {
     /** 在 SSE 事件源结束时调用。缺失协议终态时不会返回半条调用。 */
     public Result finish() {
         checkOpen();
-        closed = true;
-        ObjectNode response = chat != null ? chat.finish() : responses.finish();
-        return normalize(response, true);
+        state = State.CLOSED;
+        return normalize(frames.finish(), true);
     }
 
     /** 从 HTTP 响应体读取标准 SSE。调用者负责超时、取消与关闭传入流。 */
@@ -135,80 +153,94 @@ public final class ToolCallStream {
         checkEmpty();
         try {
             // 按协议终态收束，无需等待上游断开长连接。
-            Sse.read(input, limits.maxBytes, data -> {
+            Sse.read(input, limits.maxBytes(), data -> {
                 acceptData(data);
-                return data.equals("[DONE]") || (responses != null && responses.completed());
+                return frames.complete();
             });
             return finish();
         } finally {
-            closed = true;
+            state = State.CLOSED;
         }
     }
 
     /** 非流式响应和流式响应共享工具校验、正文识别与去重。 */
     public Result readJson(String json) {
         checkEmpty();
-        closed = true;
-        account(json);
-        ObjectNode response = Json.object(json, Code.PROTOCOL);
-        if (response.hasNonNull("error")) throw fail(Code.UPSTREAM);
-        return normalize(response, false);
+        state = State.CLOSED;
+        countBytes(json);
+        return normalize(parseEnvelope(json), false);
     }
 
-    private void account(String value) {
-        if (value.length() > limits.maxBytes ||
-                (bytes += value.getBytes(StandardCharsets.UTF_8).length + 1L) > (long) limits.maxBytes + 1)
-            throw fail(Code.LIMIT);
+    private static ObjectNode parseEnvelope(String json) {
+        ObjectNode envelope = Json.object(json, Code.PROTOCOL);
+        if (envelope.hasNonNull("error")) throw fail(Code.UPSTREAM);
+        return envelope;
+    }
+
+    private void countBytes(String value) {
+        if (value.length() > limits.maxBytes()) throw fail(Code.LIMIT);
+        // 已解帧的 data 按相邻事件间一个分隔字节计数，空事件也消耗预算。
+        if (state == State.STREAMING) receivedBytes++;
+        receivedBytes += value.getBytes(StandardCharsets.UTF_8).length;
+        if (receivedBytes > limits.maxBytes()) throw fail(Code.LIMIT);
     }
 
     private void checkOpen() {
-        if (closed) throw new IllegalStateException("Stream closed");
+        if (state == State.CLOSED) throw new IllegalStateException("Stream closed");
     }
 
     private void checkEmpty() {
         checkOpen();
-        if (streamStarted) throw new IllegalStateException("Stream already started");
+        if (state == State.STREAMING) throw new IllegalStateException("Stream already started");
     }
 
     void text(String delta) { filter.accept(delta); }
-
-    private Result normalize(ObjectNode response, boolean streamed) {
-        List<Call> calls = new ArrayList<>();
-        if (protocol == Protocol.CHAT) chat.normalize(response, calls, streamed);
-        else responses.normalize(response, calls, streamed);
-        var candidates = filter.candidates();
-        if (!candidates.isEmpty()) {
-            if (calls.isEmpty()) {
-                notices.add(Notice.TEXT_CANDIDATE);
-            } else {
-                // 一一消耗匹配，不能把一条原生调用当成无限个正文片段的凭据。
-                List<Call> remaining = new ArrayList<>(calls);
-                for (Candidate candidate : candidates) {
-                    JsonNode args = Json.arguments(candidate.arguments());
-                    Call mirror = remaining.stream().filter(c -> c.name().equals(candidate.name())
-                            && Json.arguments(c.arguments()).equals(args)).findFirst().orElseThrow(() -> fail(Code.CONFLICT));
-                    remaining.remove(mirror);
-                }
-                notices.add(Notice.MIRRORED_TEXT);
-            }
-        }
-        Kind kind = !calls.isEmpty() ? Kind.NATIVE : candidates.isEmpty() ? Kind.TEXT : Kind.REVIEW;
-        return new Result(kind, filter.text(), calls, candidates, notices, response.toString());
-    }
-
     String cleanRange(int from, int to) { return filter.cleanRange(from, to); }
     String finishText() { return filter.finish(); }
 
-    void nativeCall(List<Call> calls, JsonNode id, JsonNode name, JsonNode arguments) {
-        if (calls.size() >= limits.maxCalls) throw fail(Code.LIMIT);
-        if (id == null || !id.isTextual() || id.asText().isBlank() ||
-                id.asText().getBytes(StandardCharsets.UTF_8).length > 256 ||
-                calls.stream().anyMatch(c -> c.id().equals(id.asText()))) throw fail(Code.BAD_ID);
-        if (name == null || !name.isTextual() || !tools.contains(name.asText())) throw fail(Code.UNLISTED_TOOL);
+    private Result normalize(ObjectNode response, boolean streamed) {
+        List<Call> calls = new ArrayList<>();
+        frames.normalize(response, calls, streamed);
+        List<Candidate> candidates = filter.candidates();
+        Kind kind = classify(calls, candidates);
+        return new Result(kind, filter.text(), calls, candidates, notices, response.toString());
+    }
+
+    private Kind classify(List<Call> calls, List<Candidate> candidates) {
+        if (candidates.isEmpty()) return calls.isEmpty() ? Kind.TEXT : Kind.NATIVE;
+        if (calls.isEmpty()) {
+            notices.add(Notice.TEXT_CANDIDATE);
+            return Kind.REVIEW;
+        }
+
+        // 混合输出允许原生调用有额外项，但每个候选都必须独占一条匹配的原生调用。
+        List<Call> remaining = new ArrayList<>(calls);
+        for (Candidate candidate : candidates) {
+            JsonNode arguments = Json.arguments(candidate.arguments());
+            var mirror = remaining.stream()
+                    .filter(call -> call.name().equals(candidate.name()))
+                    .filter(call -> Json.arguments(call.arguments()).equals(arguments))
+                    .findFirst()
+                    .orElseThrow(() -> fail(Code.CONFLICT));
+            remaining.remove(mirror);
+        }
+        notices.add(Notice.MIRRORED_TEXT);
+        return Kind.NATIVE;
+    }
+
+    void addNativeCall(List<Call> calls, JsonNode id, JsonNode name, JsonNode arguments) {
+        if (calls.size() >= limits.maxCalls()) throw fail(Code.LIMIT);
+        if (id == null || !id.isTextual() || id.textValue().isBlank()) throw fail(Code.BAD_ID);
+        String callId = id.textValue();
+        if (callId.getBytes(StandardCharsets.UTF_8).length > 256) throw fail(Code.BAD_ID);
+        if (calls.stream().anyMatch(call -> call.id().equals(callId))) throw fail(Code.BAD_ID);
+        if (name == null || !name.isTextual() || !tools.contains(name.textValue())) throw fail(Code.UNLISTED_TOOL);
         if (arguments == null || !arguments.isTextual()) throw fail(Code.BAD_ARGUMENTS);
-        if (arguments.textValue().length() > limits.maxFragmentChars) throw fail(Code.LIMIT);
-        Json.arguments(arguments.textValue());
-        calls.add(new Call(id.asText(), name.asText(), arguments.textValue()));
+
+        String raw = arguments.textValue();
+        if (raw.length() > limits.maxFragmentChars()) throw fail(Code.LIMIT);
+        Json.arguments(raw);
+        calls.add(new Call(callId, name.textValue(), raw));
     }
 
     /**
@@ -220,8 +252,8 @@ public final class ToolCallStream {
         for (int i = 0; i < candidates.size(); i++) {
             var expected = candidates.get(i);
             var actual = nativeCalls.get(i);
-            if (!expected.name().equals(actual.name()) ||
-                    !Json.arguments(expected.arguments()).equals(Json.arguments(actual.arguments()))) return false;
+            if (!expected.name().equals(actual.name())) return false;
+            if (!Json.arguments(expected.arguments()).equals(Json.arguments(actual.arguments()))) return false;
         }
         return true;
     }

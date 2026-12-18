@@ -10,112 +10,151 @@ import java.util.TreeMap;
 import static dev.toolcall.compat.ToolCallStream.*;
 
 /** 只接受一次选择（n=1）。choice.index 与 tool_calls[].index 是两套独立编号。 */
-final class ChatFrames {
+final class ChatFrames implements Frames {
     private final ToolCallStream stream;
-    private final Map<Integer, Slot> slots = new TreeMap<>();
+    private final Map<Integer, PartialCall> callsByIndex = new TreeMap<>();
     private final ObjectNode response = Json.obj();
     private final StringBuilder reasoning = new StringBuilder();
-    private boolean hasReasoning, done;
-    private String reason;
+    private boolean hasReasoning;
+    private boolean done;
+    private String finishReason;
 
-    ChatFrames(ToolCallStream stream) { this.stream = stream; }
-
-    void done() {
-        if (done || reason == null) throw fail(Code.INCOMPLETE);
-        done = true;
+    ChatFrames(ToolCallStream stream) {
+        this.stream = stream;
     }
 
-    void delta(ObjectNode event) {
+    @Override
+    public void accept(ObjectNode event) {
         if (done) throw fail(Code.PROTOCOL);
+        mergeMetadata(event);
+
+        // include_usage 的统计帧可在 finish_reason 之后到达，只有 usage，没有 choice。
+        var choices = event.path("choices");
+        if (choices.isArray() && choices.isEmpty() && event.path("usage").isObject()) return;
+        if (finishReason != null) throw fail(Code.PROTOCOL);
+
+        var choice = oneChoice(event);
+        finishReason = Json.optional(choice, "finish_reason");
+        if (finishReason != null) {
+            checkReason(finishReason);
+            if (!choice.hasNonNull("delta")) return;
+        }
+
+        var delta = choice.path("delta");
+        checkMessage(delta);
+        String content = Json.optional(delta, "content");
+        if (content != null) stream.text(content);
+
+        String thought = Json.optional(delta, "reasoning_content");
+        if (thought != null) {
+            hasReasoning = true;
+            reasoning.append(thought);
+        }
+        if (delta.hasNonNull("tool_calls")) appendCalls(delta.get("tool_calls"));
+    }
+
+    private void mergeMetadata(ObjectNode event) {
         for (String field : List.of("id", "model", "service_tier", "system_fingerprint")) {
             String value = Json.consistent(Json.optional(response, field), Json.optional(event, field));
             if (value != null) response.put(field, value);
         }
         if (event.hasNonNull("created")) response.set("created", event.get("created"));
         if (event.path("usage").isObject()) response.set("usage", event.get("usage"));
-        var choices = event.path("choices");
-        // include_usage 的末帧可以只有 usage，没有 choice。
-        if (choices.isArray() && choices.isEmpty() && event.path("usage").isObject()) return;
-        if (reason != null) throw fail(Code.PROTOCOL);
-        var choice = oneChoice(event);
-        var delta = choice.path("delta");
-        reason = Json.optional(choice, "finish_reason");
-        if (reason != null) checkReason(reason);
-        if (reason != null && !choice.hasNonNull("delta")) return;
-        checkMessage(delta);
-        String piece = Json.optional(delta, "content");
-        if (piece != null) stream.text(piece);
-        String thought = Json.optional(delta, "reasoning_content");
-        if (thought != null) {
-            hasReasoning = true;
-            reasoning.append(thought);
-        }
-        if (delta.hasNonNull("tool_calls")) {
-            var parts = delta.get("tool_calls");
-            if (!parts.isArray()) throw fail(Code.PROTOCOL);
-            for (var part : parts) {
-                int index = indexOf(part, parts.size());
-                if (index >= stream.limits.maxCalls()) throw fail(Code.LIMIT);
-                slots.computeIfAbsent(index, i -> new Slot()).append(part);
-            }
+    }
+
+    private void appendCalls(JsonNode fragments) {
+        if (!fragments.isArray()) throw fail(Code.PROTOCOL);
+        for (JsonNode fragment : fragments) {
+            int index = resolveIndex(fragment, fragments.size());
+            if (index >= stream.limits.maxCalls()) throw fail(Code.LIMIT);
+            callsByIndex.computeIfAbsent(index, ignored -> new PartialCall()).append(fragment);
         }
     }
 
-    private int indexOf(JsonNode part, int count) {
-        if (part.hasNonNull("index")) return Json.index(part, "index");
+    private int resolveIndex(JsonNode fragment, int count) {
+        if (fragment.hasNonNull("index")) return Json.index(fragment, "index");
+
         stream.notices.add(Notice.IMPLICIT_INDEX);
-        String id = Json.optional(part, "id");
+        String id = Json.optional(fragment, "id");
         if (id != null && !id.isEmpty()) {
-            for (var entry : slots.entrySet()) {
+            for (var entry : callsByIndex.entrySet()) {
                 if (id.equals(entry.getValue().id)) return entry.getKey();
             }
         }
-        if (count != 1 || slots.size() > 1 || (!slots.isEmpty() && !slots.containsKey(0)))
-            throw fail(Code.PROTOCOL);
+
+        // 没有可定位的 ID 时，只接受唯一的第 0 项。
+        boolean onlyFirst = callsByIndex.isEmpty() || (callsByIndex.size() == 1 && callsByIndex.containsKey(0));
+        if (count != 1 || !onlyFirst) throw fail(Code.PROTOCOL);
         return 0;
     }
 
-    private final class Slot {
-        private String id, name;
-        private final StringBuilder args = new StringBuilder();
-        void append(JsonNode part) {
-            if (!part.isObject() || (part.hasNonNull("type") && !"function".equals(part.path("type").textValue())))
+    private final class PartialCall {
+        private String id;
+        private String name;
+        private final StringBuilder arguments = new StringBuilder();
+
+        void append(JsonNode fragment) {
+            if (!fragment.isObject()) throw fail(Code.PROTOCOL);
+            if (fragment.hasNonNull("type") && !"function".equals(fragment.path("type").textValue())) {
                 throw fail(Code.PROTOCOL);
-            String nextId = Json.optional(part, "id");
+            }
+
+            String nextId = Json.optional(fragment, "id");
             if (nextId != null && nextId.isEmpty()) stream.notices.add(Notice.EMPTY_DELTA_ID);
             id = Json.consistent(id, nextId);
-            if (!part.hasNonNull("function")) return;
-            JsonNode f = part.path("function");
-            if (!f.isObject()) throw fail(Code.PROTOCOL);
-            String value = Json.optional(f, "name");
-            if (value != null && !value.isEmpty()) {
-                // 部分兼容网关重复全名，另一些把名称切开。已命中完整名称后禁止换名。
-                if (name == null || name.equals(value)) name = value;
-                else if (!stream.tools.contains(name) && stream.tools.stream().anyMatch(n -> n.startsWith(name + value)))
-                    name += value;
-                else throw fail(Code.CONFLICT);
+            if (!fragment.hasNonNull("function")) return;
+
+            JsonNode function = fragment.get("function");
+            if (!function.isObject()) throw fail(Code.PROTOCOL);
+            mergeName(Json.optional(function, "name"));
+            String delta = Json.optional(function, "arguments");
+            if (delta != null) arguments.append(delta);
+            if (arguments.length() > stream.limits.maxFragmentChars()) throw fail(Code.LIMIT);
+        }
+
+        private void mergeName(String next) {
+            if (next == null || next.isEmpty() || next.equals(name)) return;
+            if (name == null) {
+                name = next;
+                return;
             }
-            String delta = Json.optional(f, "arguments");
-            if (delta != null) args.append(delta);
-            if (args.length() > stream.limits.maxFragmentChars()) throw fail(Code.LIMIT);
+
+            // 兼容分片名称。已命中完整名称后，即使另一个工具以此开头也不能换名。
+            String combined = name + next;
+            if (stream.tools.contains(name) || stream.tools.stream().noneMatch(n -> n.startsWith(combined))) {
+                throw fail(Code.CONFLICT);
+            }
+            name = combined;
         }
 
         ObjectNode asNode() {
             ObjectNode node = Json.obj().put("id", id).put("type", "function");
-            node.putObject("function").put("name", name).put("arguments", args.toString());
+            node.putObject("function").put("name", name).put("arguments", arguments.toString());
             return node;
         }
     }
 
-    ObjectNode finish() {
+    @Override
+    public void onDoneMarker() {
+        if (done || finishReason == null) throw fail(Code.INCOMPLETE);
+        done = true;
+    }
+
+    @Override
+    public boolean complete() {
+        return done;
+    }
+
+    @Override
+    public ObjectNode finish() {
         if (!done) throw fail(Code.INCOMPLETE);
         response.put("object", "chat.completion");
-        var choice = response.putArray("choices").addObject().put("index", 0).put("finish_reason", reason);
+        var choice = response.putArray("choices").addObject().put("index", 0).put("finish_reason", finishReason);
         var message = choice.putObject("message").put("role", "assistant");
         if (hasReasoning) message.put("reasoning_content", reasoning.toString());
-        if (!slots.isEmpty()) {
+        if (!callsByIndex.isEmpty()) {
             var calls = message.putArray("tool_calls");
-            for (var entry : slots.entrySet()) {
+            for (var entry : callsByIndex.entrySet()) {
                 if (calls.size() != entry.getKey()) throw fail(Code.INCOMPLETE);
                 calls.add(entry.getValue().asNode());
             }
@@ -123,24 +162,21 @@ final class ChatFrames {
         return response;
     }
 
-    void normalize(ObjectNode result, List<Call> calls, boolean streamed) {
+    @Override
+    public void normalize(ObjectNode result, List<Call> calls, boolean streamed) {
         var choice = oneChoice(result);
-        checkReason(Json.required(choice, "finish_reason"));
+        String reason = Json.required(choice, "finish_reason");
+        checkReason(reason);
         checkMessage(choice.path("message"));
         var message = (ObjectNode) choice.get("message");
-        var array = message.path("tool_calls");
-        if (message.hasNonNull("tool_calls") && !array.isArray()) throw fail(Code.PROTOCOL);
-        for (var item : array) {
-            if (!"function".equals(item.path("type").textValue())) throw fail(Code.PROTOCOL);
-            var f = item.path("function");
-            stream.nativeCall(calls, item.get("id"), f.get("name"), f.get("arguments"));
-        }
-        if ("tool_calls".equals(choice.path("finish_reason").textValue()) && calls.isEmpty())
-            throw fail(Code.INCOMPLETE);
-        if (!calls.isEmpty() && "stop".equals(choice.path("finish_reason").textValue())) {
+        collectNativeCalls(message, calls);
+
+        if ("tool_calls".equals(reason) && calls.isEmpty()) throw fail(Code.INCOMPLETE);
+        if ("stop".equals(reason) && !calls.isEmpty()) {
             stream.notices.add(Notice.STOP_WITH_CALLS);
             choice.put("finish_reason", "tool_calls");
         }
+
         if (!streamed) {
             String content = Json.optional(message, "content");
             if (content != null) stream.text(content);
@@ -151,10 +187,23 @@ final class ChatFrames {
         message.put("role", "assistant");
     }
 
+    private void collectNativeCalls(ObjectNode message, List<Call> calls) {
+        if (!message.hasNonNull("tool_calls")) return;
+        JsonNode array = message.get("tool_calls");
+        if (!array.isArray()) throw fail(Code.PROTOCOL);
+        for (var item : array) {
+            if (!"function".equals(item.path("type").textValue())) throw fail(Code.PROTOCOL);
+            var function = item.path("function");
+            stream.addNativeCall(calls, item.get("id"), function.get("name"), function.get("arguments"));
+        }
+    }
+
     private static ObjectNode oneChoice(JsonNode event) {
         var choices = event.path("choices");
-        if (!choices.isArray() || choices.size() != 1 || !(choices.get(0) instanceof ObjectNode choice)
-                || (choice.has("index") && Json.index(choice, "index") != 0)) throw fail(Code.PROTOCOL);
+        if (!choices.isArray() || choices.size() != 1 || !(choices.get(0) instanceof ObjectNode choice)) {
+            throw fail(Code.PROTOCOL);
+        }
+        if (choice.has("index") && Json.index(choice, "index") != 0) throw fail(Code.PROTOCOL);
         return choice;
     }
 
@@ -164,9 +213,10 @@ final class ChatFrames {
     }
 
     private static void checkMessage(JsonNode message) {
-        if (!message.isObject() || message.hasNonNull("function_call") ||
-                (message.hasNonNull("role") && !"assistant".equals(message.path("role").textValue())))
+        if (!message.isObject() || message.hasNonNull("function_call")) throw fail(Code.PROTOCOL);
+        if (message.hasNonNull("role") && !"assistant".equals(message.path("role").textValue())) {
             throw fail(Code.PROTOCOL);
+        }
         if (message.hasNonNull("refusal") && !message.path("refusal").asText().isEmpty()) throw fail(Code.REFUSAL);
     }
 }

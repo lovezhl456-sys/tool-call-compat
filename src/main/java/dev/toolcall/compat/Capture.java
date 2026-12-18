@@ -7,85 +7,105 @@ import java.util.List;
 
 import static dev.toolcall.compat.ToolCallStream.*;
 
+/** 一段疑似工具调用的增量解析。push 返回 true 后才能调用 found 取出候选。 */
 interface Capture {
-    boolean push(char c);
+    boolean push(char character);
     List<Candidate> found();
 
-    /** 只找结构结束位置。完整性、重复键、尾随值交给严格 JSON 解码器。 */
+    /** 只定位 JSON 结束位置。完整性、重复键和尾随值交给严格 JSON 解码器。 */
     final class Balance {
         private int depth;
-        private boolean quoted, escaped;
+        private boolean quoted;
+        private boolean escaped;
+
         boolean push(char c) {
-            if (escaped) escaped = false;
-            else if (quoted && c == '\\') escaped = true;
-            else if (c == '"') quoted = !quoted;
-            else if (!quoted) {
+            if (escaped) {
+                escaped = false;
+            } else if (quoted && c == '\\') {
+                escaped = true;
+            } else if (c == '"') {
+                quoted = !quoted;
+            } else if (!quoted) {
                 if (c == '[' || c == '{') {
-                    if (++depth > 96) throw fail(Code.LIMIT);
-                } else if (c == ']' || c == '}') return --depth == 0;
+                    depth++;
+                    if (depth > Json.MAX_DEPTH) throw fail(Code.LIMIT);
+                } else if (c == ']' || c == '}') {
+                    depth--;
+                    return depth == 0;
+                }
             }
             return false;
         }
     }
 
-    /** 对象、对象数组、已登记的工具名直接跟对象，或工具名加圆括号。 */
+    /** 裸对象、对象数组、lookup{...} 和 lookup({...})。 */
     final class Bare implements Capture {
         private final String name;
-        private final boolean parens;
+        private final boolean parenthesized;
         private final ToolCallStream stream;
         private final StringBuilder data = new StringBuilder();
         private final Balance balance = new Balance();
-        private boolean awaitClose;
+        private boolean awaitingParenthesis;
 
-        Bare(String name, boolean parens, ToolCallStream stream) {
+        Bare(String name, boolean parenthesized, ToolCallStream stream) {
             this.name = name;
-            this.parens = parens;
+            this.parenthesized = parenthesized;
             this.stream = stream;
         }
 
-        @Override public boolean push(char c) {
-            if (awaitClose) {
+        @Override
+        public boolean push(char c) {
+            if (awaitingParenthesis) {
                 if (Character.isWhitespace(c)) return false;
                 if (c != ')') throw fail(Code.BAD_ARGUMENTS);
                 return true;
             }
-            if (data.isEmpty() && Character.isWhitespace(c)) return false;
-            if (data.isEmpty() && c != '{' && c != '[') throw fail(Code.BAD_ARGUMENTS);
+            if (data.isEmpty()) {
+                if (Character.isWhitespace(c)) return false;
+                if (c != '{' && c != '[') throw fail(Code.BAD_ARGUMENTS);
+            }
             data.append(c);
             if (!balance.push(c)) return false;
-            awaitClose = parens;
-            return !parens;
+            awaitingParenthesis = parenthesized;
+            return !parenthesized;
         }
 
-        @Override public List<Candidate> found() {
-            if (name != null) return List.of(new Candidate("named-json", name, Json.arguments(data.toString()).toString()));
-            return decode(data.toString(), false, stream);
+        @Override
+        public List<Candidate> found() {
+            if (name == null) return decode(data.toString(), false, stream);
+            String arguments = Json.arguments(data.toString()).toString();
+            return List.of(new Candidate("named-json", name, arguments));
         }
     }
 
-    static List<Candidate> decode(String data, boolean explicit, ToolCallStream stream) {
-        var node = Json.parse(data, Code.BAD_ARGUMENTS);
-        if (node.has("tool_calls")) {
-            explicit = true;
-            node = node.get("tool_calls");
+    static List<Candidate> decode(String data, boolean wrapped, ToolCallStream stream) {
+        JsonNode root = Json.parse(data, Code.BAD_ARGUMENTS);
+        if (root.has("tool_calls")) {
+            wrapped = true;
+            root = root.get("tool_calls");
         }
+        String format = wrapped ? "wrapped-json" : "bare-json";
+        Iterable<JsonNode> items = root.isArray() ? root : List.of(root);
         List<Candidate> result = new ArrayList<>();
-        Iterable<JsonNode> items = node.isArray() ? node : List.of(node);
-        boolean unrelated = false;
-        for (var item : items) {
-            var value = item.has("function") ? item.get("function") : item;
-            if (!value.isObject() || !value.has("name") || !value.has("arguments")) {
-                unrelated = true;
+        boolean hasOrdinaryValue = false;
+        for (JsonNode item : items) {
+            JsonNode function = item.has("function") ? item.get("function") : item;
+            if (!function.isObject() || !function.has("name") || !function.has("arguments")) {
+                hasOrdinaryValue = true;
                 continue;
             }
-            String name = Json.required(value, "name");
+            String name = Json.required(function, "name");
             if (!stream.tools.contains(name)) throw fail(Code.UNLISTED_TOOL);
-            var a = value.get("arguments");
-            var args = Json.arguments(a.isTextual() ? a.textValue() : a.toString());
+            JsonNode arguments = function.get("arguments");
+            String source = arguments.isTextual() ? arguments.textValue() : arguments.toString();
+            String normalized = Json.arguments(source).toString();
             if (result.size() >= stream.limits.maxCalls()) throw fail(Code.LIMIT);
-            result.add(new Candidate(explicit ? "wrapped-json" : "bare-json", name, args.toString()));
+            result.add(new Candidate(format, name, normalized));
         }
-        if ((explicit && result.isEmpty()) || (unrelated && !result.isEmpty())) throw fail(Code.PARTIAL_MARKUP);
+
+        // 纯业务 JSON 原样放行。显式工具块不能为空，数组也不能混入普通业务数据。
+        if (wrapped && result.isEmpty()) throw fail(Code.PARTIAL_MARKUP);
+        if (hasOrdinaryValue && !result.isEmpty()) throw fail(Code.PARTIAL_MARKUP);
         return result;
     }
 }

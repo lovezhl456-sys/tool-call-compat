@@ -1,6 +1,6 @@
 # 多模型工具调用的兼容设计与异常清单
 
-核对日期为 2026-12-17。设计对象是 Java SSE 消费模块，Helm 工作流是第一个接入方。协议只覆盖函数工具。以下将官方约定、上游实现、用户报障与本项目对策分别列出。社区报告可以证明有人观察到对应现象，不能确定故障归属或平均发生率。
+核对日期为 2026-12-17。设计对象是 Java SSE 消费模块，协议只覆盖函数工具。以下将官方约定、上游实现、用户报障与本项目对策分别列出。社区报告可以证明有人观察到对应现象，不能确定故障归属或平均发生率。
 
 ## 一次请求的生命周期
 
@@ -30,10 +30,16 @@ flowchart LR
 1. 用户模块负责请求、身份、取消、超时、下游积压和执行。组件只消费本轮响应，入口见 [ToolCallStream](../src/main/java/dev/toolcall/compat/ToolCallStream.java)。同一个实例不处理多个请求，不跨轮复用。
 2. [Sse](../src/main/java/dev/toolcall/compat/Sse.java) 按 [WHATWG SSE 规范](https://html.spec.whatwg.org/multipage/server-sent-events.html#event-stream-interpretation) 处理 UTF-8 与事件边界。网络字节块可能切断字符，data 行也可以有多条。正文扫描发生在外层 JSON 解码之后。已有 SSE 库可跳过这层。
 3. [ChatFrames](../src/main/java/dev/toolcall/compat/ChatFrames.java) 只接受第 0 个选择，按 `tool_calls[].index` 聚合名称、调用 ID 和参数。兼容后续空 ID，非空 ID 矛盾时拒绝。索引缺失时仅在 ID 可定位或唯一的第 0 项无歧义时接受。没有完整 ID 或名称不派发。`finish_reason` 与 `[DONE]` 都须出现。`stop` 携带完整原生调用时会规范化并记录 `STOP_WITH_CALLS`。
-4. [ResponseFrames](../src/main/java/dev/toolcall/compat/ResponseFrames.java) 按 `output_index` 聚合，交叉核对 `item_id`、`call_id`、输出项、参数和消息快照。`done` 只核对完整值，不把它当作额外增量拼接。一次调用完成不代表整轮成功，只有 `response.completed` 且最终状态正常才提交。保留原始 reasoning 项用于续传。
+4. [ResponseFrames](../src/main/java/dev/toolcall/compat/ResponseFrames.java) 按 `output_index` 路由事件，由 [ResponseItem](../src/main/java/dev/toolcall/compat/ResponseItem.java) 交叉核对 `item_id`、`call_id`、输出项、参数和消息快照。`done` 只核对完整值，不把它当作额外增量拼接。一次调用完成不代表整轮成功，只有 `response.completed` 且最终状态正常才提交。保留原始 reasoning 项用于续传。
 5. [ContentFilter](../src/main/java/dev/toolcall/compat/ContentFilter.java) 同时扫描整个正文。遇到标记前缀，先放行它前面的连续文本。失败后向前推进一个字符，保留新起点可能组成的标记。例如 `<<to` 中第一个小于号可放行，第二个不能丢。匹配成功后分别交给 [XmlCapture](../src/main/java/dev/toolcall/compat/XmlCapture.java) 或 [Capture](../src/main/java/dev/toolcall/compat/Capture.java)。同片的剩余内容继续扫描。
 6. 通过协议终态后，正文候选与原生调用一一核对。能对应的镜像只保留原生派发路径。额外或不一致的候选阻断整轮。没有原生调用时，只返回 `REVIEW`。异常标记和未闭合结构不会变成一次成功的空答复。
 7. 宿主先检查整批参数再调用任何业务服务。[ArgumentChecks](../src/main/java/dev/toolcall/compat/ArgumentChecks.java) 提供常见结构约束。实际执行必须再核对用户权限、工具作用域、完整参数规则、业务幂等和操作结果。一个合法 JSON 对象可能是示例、历史回显或未获授权的操作。
+
+## 读代码时先看三个边界
+
+- `ToolCallStream` 管理 `NEW → STREAMING → CLOSED`。直接传入完整 JSON 时从 `NEW` 进入 `CLOSED`。协议结束和流读取失败都会关闭实例，下一轮重新创建。
+- `ContentFilter` 的 `cursor` 是原文里下一个待检查的位置，`pendingStart` 是还没有决定去留的区间起点。`emitted` 只在清理后的正文中计数。某一片以 `你好<to` 结束时，先回调“你好”，只把 `<to` 留给下一片判断。
+- `ChatFrames` 按原生工具索引组装调用，`ResponseItem` 把同一输出项的声明、增量和快照放在一起核对。正文解析只会产生候选，最终由 `ToolCallStream.classify` 决定是否有冲突或镜像。
 
 ## 三家的异常和证据
 
@@ -88,4 +94,5 @@ lookup({"id":"0007"})
 - [ContentTest](../src/test/java/dev/toolcall/compat/ContentTest.java) 对 12 种格式逐个位置拆成两片，另做逐 UTF-16 单元切分。还包括普通文本、重叠前缀、文档示例、闭合符字面量和残片。
 - [ProtocolTest](../src/test/java/dev/toolcall/compat/ProtocolTest.java) 覆盖多路调用、终态、SSE 任意字节边界、严格 JSON、资源限制、并发隔离和独立复核。
 - [ResponsesTest](../src/test/java/dev/toolcall/compat/ResponsesTest.java) 覆盖参数 done 缺名、快照改写、拒绝、推理项续传及回填 ID。
+- [PrivacyTest](../src/test/java/dev/toolcall/compat/PrivacyTest.java) 覆盖异常堆栈、对象摘要、正文回调和续传数据之间的边界。
 - 运行 `mvn test`。线上调用不在自动化测试中。[返回接入说明](../README.md)

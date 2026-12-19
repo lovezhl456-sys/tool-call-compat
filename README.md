@@ -2,7 +2,7 @@
 
 给 **JDK 21** 的 SSE 客户端加一层工具调用解析。支持 Qwen 百炼兼容接口、DeepSeek、OpenAI Chat Completions 和 OpenAI Responses 的函数工具。库只消费响应，网络请求、密钥、授权和工具执行都由宿主负责。
 
-**0.2.1 的严格模式补齐了 DeepSeek V3 和 V3.1 的旧式工具标记。** 原构造器继续使用兼容模式。需要中止异常正文时，改用 `ToolCallStream.guarded(...)`。备用模型由调用方选择，组件不会发起请求或自动重试。
+**0.3.0 在严格模式中补充 Kimi、MiniMax 等工具标记，增加可选的 Chat 推理分离和派发前参数检查。** 原构造器继续使用兼容模式。需要中止异常正文时，改用 `ToolCallStream.guarded(...)`。备用模型由调用方选择，组件不会发起请求或自动重试。
 
 同一份 [Qwen 合成输入](examples/qwen.sse) 在两种模式下的表现如下。
 
@@ -26,7 +26,7 @@ git clone https://github.com/lovezhl456-sys/tool-call-compat.git
 cd tool-call-compat
 mvn clean install
 mvn org.apache.maven.plugins:maven-dependency-plugin:3.11.0:build-classpath -Dmdep.outputFile=target/classpath.txt -DincludeScope=runtime
-CP="target/tool-call-compat-0.2.1.jar:$(cat target/classpath.txt)"
+CP="target/tool-call-compat-0.3.0.jar:$(cat target/classpath.txt)"
 java --class-path "$CP" examples/ReadStream.java chat < examples/chat.sse
 java --class-path "$CP" examples/ReadStream.java chat --show-text < examples/qwen.sse
 java --class-path "$CP" examples/ReadStream.java chat < examples/deepseek.sse
@@ -50,7 +50,7 @@ java --class-path "$CP" examples/GuardedFallback.java examples/qwen.sse examples
 <dependency>
   <groupId>dev.toolcall</groupId>
   <artifactId>tool-call-compat</artifactId>
-  <version>0.2.1</version>
+  <version>0.3.0</version>
 </dependency>
 ~~~
 
@@ -91,6 +91,15 @@ public final class ChatTurn {
 
 `readSse` 和 `readJson` 直接返回结果，无需再调用 `finish()`。调用方负责 HTTP 状态检查、整轮超时、取消和关闭底层流。使用 Responses 时换成 `Protocol.RESPONSES`。
 
+### 显式分离 Chat 的推理和正文
+
+默认只接收字符串或空内容。确认服务商的返回形状后，在输入首个事件之前按需开启以下选项。两者均可用于兼容或严格模式，仅适用于 Chat。
+
+- `stream.allowChatParts()` 接受由 `{"type":"text","text":"…"}` 和 `{"type":"think","think":"…"}` 组成的数组。只有 text 部件进入同一正文检测器。未知部件、拒答和冲突推理会使本轮失败。
+- `stream.separateLeadingThink()` 处理确定使用 `<think>…</think>` 前缀的接口。仅拆分绝对开头的第一段，支持跨事件闭合。未闭合的推理段不能完成，普通正文中的同形示例仍按正文处理。若服务商已经单独返回推理，请保持此选项关闭。
+
+分离出的内容只在 `responseJson()` 中以 `reasoning_content` 保留。回调收不到这部分，仍须限制续传记录、日志和错误报告的访问。
+
 ### 严格模式与备用模型
 
 三个输入入口都支持严格模式。可以省略最后的限制参数。以下示例使用空回调，等待完整结果再决定能否播出。调用方捕获 `ToolCallStream.BlockedText` 时，可以读取 `reason()`，无需接触原文。
@@ -114,7 +123,7 @@ final class GuardedTurn {
 
 | `BlockedText.reason()` | 触发条件 |
 |---|---|
-| `TOOL_MARKUP` | 已知 XML、DSML、DeepSeek V3/V3.1 旧式标记或 GLM 参数标签，含支持的 HTML 实体写法。即使处于代码或示例中也检查 |
+| `TOOL_MARKUP` | 已知 XML、DSML、DeepSeek V3/V3.1、GLM、Kimi、MiniMax 的已知标记及部分工具路由头，含支持的 HTML 实体写法。即使处于代码或示例中也检查 |
 | `NAMED_CALL` | 本轮登记的工具名后出现 `(` 或 `{`，中间允许空白。像 `lookup(id=7)` 这样的写法也会触发 |
 | `TOOL_JSON` | 正文中的 JSON 对象或对象数组含调用结构。先收齐结构再判断，普通业务 JSON 原样保留 |
 | `PARTIAL_MARKUP` | 协议正常结束，但正文仍有可疑标签前缀或正在捕获的 JSON 残片。该原因表示不确定 |
@@ -137,6 +146,8 @@ final class GuardedTurn {
 
 `responseJson()` 保留同协议终态，供 SDK 适配器续传。Chat 续传要保留 assistant 消息、适用的 `reasoning_content` 和每个 `tool_call_id`。Responses 续传使用 `output` 数组和 `function_call_output.call_id`，区分输出项自身的 `id`。这些内容可能含私密数据。
 
+检查 `result.notices()`。同一个 Chat 增量内重复使用调用序号会标记 `DUPLICATE_DELTA_INDEX`，跨事件正常续写不会触发。兼容模式中，XML 参数值内出现下一个参数起始标签会标记 `AMBIGUOUS_PARAMETER`，保留原文候选且不猜测缺失的闭合位置。对要求明确调用的工作流，出现这两种提示应在复核和派发前停止。
+
 ### 如何复核只出现在正文里的工具请求
 
 1. 确认 `kind() == REVIEW`，本轮尚未执行任何工具。逐条核对候选名称、参数和本次请求的允许范围。
@@ -146,14 +157,22 @@ final class GuardedTurn {
 
 [ArgumentChecks.validate(arguments, schemaNode)](src/main/java/dev/toolcall/compat/ArgumentChecks.java) 返回通过常用结构检查的 `ObjectNode`。支持类型、必填、枚举、常量、常见长度、数值上下界、嵌套对象和数组。它只实现部分 JSON Schema 规则，`$ref`、`oneOf`、正则等复杂约束需由业务验证器执行。
 
+### 派发前的增强检查
+
+选择增强检查时，在请求前对每个已授权工具执行 `ArgumentChecks.checkDispatchSchema(schemaNode)`。模型返回后，按调用名称查找相应的**已登记** Schema，对整批原生调用逐一执行 `ArgumentChecks.validateForDispatch(call.arguments(), schemaNode)`，全部通过后再派发。
+
+增强入口支持文档内指针、组合分支、否定、简单正则、按属性名匹配、数组前缀和唯一性等约束。只接收明确支持的子集。外部引用、未知约束和不支持的正则返回 `UNSUPPORTED_SCHEMA`，校验超出预算返回 `LIMIT`，参数不匹配返回 `BAD_ARGUMENTS`。此时不要自动降级到基础检查。详细范围和限制见[设计说明](docs/design.md#派发前校验的边界)。
+
+组件不负责强制工具选择、跨轮调用总量、业务状态或备用模型。宿主应在整批校验前核对调用要求，在派发后按调用编号回填结果。工具执行失败或状态未知时，先核实外部状态再决定是否重试。需要保证复述正确时，将最终答复与可信回执字段直接比对。
+
 ## 适用范围
 
 - 单轮只接收一个选择（`n=1`），可以交错返回多个函数调用。多个 choice、平台内置工具、旧版无调用 ID 的 `function_call` 不在本版范围内。
 - `ToolCallStream.Limits` 默认限制每轮 1 MiB、单段工具内容 65,536 个 UTF-16 单元、32 个调用。组件保留有界的正文和终态，回调同步执行。
 - 普通文本可在当前回调交付。标签、裸 JSON、工具名前缀和代码围栏可能等到下一片才能判断。`Set.of()` 表示本轮无可用工具。兼容模式原样保留正文，严格模式仍检查已知标签和工具 JSON。两种模式都不会允许未登记的原生调用。
 - GLM 支持限于识别正文中的已知标记。严格模式可能阻断引用工具语法的正常说明，也无法识别所有变体或判断业务承诺是否真实。
-- `mvn test` 默认运行切分、异常、协议冲突、隐私测试和 [255 条社区样本回归](docs/community-tests.md)。单跑社区用例可用 `mvn -Dtest=CommunityCorpusTest test`。样本保存在测试资源目录，不需要模型密钥，也不进入运行 JAR。
-- [持续回归](.github/workflows/regression.yml)在推送和拉取请求时核对实际执行的样本数。每周一或手动运行时还会只读比对 CanIToolCall 上游，更新方法见[样本维护说明](docs/community-tests.md#持续回归)。
+- `mvn test` 默认运行切分、异常、协议冲突、隐私测试和 [CanIToolCall 255 条与 Bellwether 106 条回归](docs/community-tests.md)。单跑社区用例可用 `mvn -Dtest=CommunityCorpusTest,BellwetherTest test`。样本保存在测试资源目录，不需要模型密钥，也不进入运行 JAR。
+- [持续回归](.github/workflows/regression.yml)在推送和拉取请求时核对实际执行的样本数。每周一或手动运行时还会只读比对两个上游的选定文件，更新方法见[样本维护说明](docs/community-tests.md#持续回归)。
 
 ## 可选的 DeepSeek 双轮示例
 

@@ -1,8 +1,8 @@
 # 工具标记误入正文的社区回归
 
-运行 `mvn test` 会自动执行 [CommunityCorpusTest](../src/test/java/dev/toolcall/compat/CommunityCorpusTest.java)。运行 `mvn -Dtest=CommunityCorpusTest test` 可只测这批样本。每条用例的名称包含上游 ID。日常回放使用[本地测试数据](../src/test/resources/canitoolcall/cases.jsonl)，无需 Python、外部模型、网络或上游引擎。首次构建仍需准备常规 Maven 依赖。
+运行 `mvn test` 会自动执行 [CanIToolCall](../src/test/java/dev/toolcall/compat/CommunityCorpusTest.java) 和 [Bellwether](../src/test/java/dev/toolcall/compat/BellwetherTest.java)。单独回放两组使用 `mvn -Dtest=CommunityCorpusTest,BellwetherTest test`。合计 361 条固定记录，均在本地执行。首次构建仍需准备 Maven 依赖。日常回放不依赖 Python、网络、模型密钥或上游推理引擎。
 
-## 回放什么
+## CanIToolCall 的 255 条正文回放
 
 假设上游错误地把模型原始输出整个放进了正文。每条样本用原工具名创建严格模式实例，分别模拟 Chat 和 Responses 的正文事件，每种协议各跑整段和逐 Unicode 码点两种切法。255 条样本共 1,020 次回放。不要把这些模拟输入用作线上故障率的分母。
 
@@ -19,11 +19,34 @@
 - 上游判断能否解析出调用，本组件检查正文中是否出现标记。例如 `qwen3-xml/q38-truncated-at-tool-call-open` 只有开头标记，不能还原一次完整调用，仍应在正文出口阻断。
 - DeepSeek V3 和 V3.1 的 29 条旧格式样本包含 `<｜tool▁calls▁begin｜>`。严格模式也单独拦截 `<｜tool▁calls▁end｜>`、`<｜tool▁call▁begin｜>`、`<｜tool▁call▁end｜>` 和 `<｜tool▁sep｜>`。[GuardedTest](../src/test/java/dev/toolcall/compat/GuardedTest.java) 另测这些标记独立出现、任意单切点、空工具集、相似普通文字和兼容模式的原行为。
 
+## Bellwether 的 106 条双模式回放
+
+在 [固定提交](https://github.com/smg-project/bellwether/tree/d9ddc1a9394039994aa2f8246bc1e2d5e392112a/fixtures) 中选用下表的 12 个文件。只取 `parse` 下列明的 JSONL，不包含压缩大集合。相同输出可能有不同工具、来源或切分。106 个不同 ID 对应 86 种完整输出，逐字比较没有与 CanIToolCall 这 255 条重复。
+
+| 型号 | 文件 | 记录 | 带参考调用 |
+|---|---|---:|---:|
+| Qwen3-8B | common、turns | 28 | 18 |
+| Qwen3-Coder-30B-A3B-Instruct | common | 11 | 8 |
+| GLM-4.7 | common、native | 13 | 11 |
+| DeepSeek-V3.1 | common、native、turns | 7 | 0 |
+| DeepSeek-V3.2 | common、turns | 19 | 14 |
+| DeepSeek-V4-Flash | common、turns | 28 | 18 |
+
+[固定数据](../src/test/resources/bellwether/cases.jsonl)保留输出片段和全部 4,710 个计划。先核对拼接原文，再把每个计划按 Chat 和 Responses 各走一遍兼容与严格模式，共 18,840 次正文回放。每条断言实际回调的前缀和终态，阻断后还检查实例无法继续使用。
+
+- 严格模式阻断全部 69 条含调用的输出，其中 16 条包含多次调用。另有 7 条上游无调用的说明文字也触发严格策略，分别为 5 个代码围栏示例、1 个调用形状的 JSON、1 个工具名与参数分行的例子。其余 30 条完整保留。已经回调的普通前缀仍由宿主负责。
+- 兼容模式核对 58 条候选的名称、参数与顺序。11 条 GLM 裸函数名沿用原有 `PARTIAL_MARKUP` 失败行为。无调用的 37 条中，36 条原样保留，1 条正文 JSON 进入 `REVIEW`。所有正文回放均不得生成原生调用。
+- 同一批 69 条参考调用另外放入原生字段，赋予测试 ID，分别检查两种模式和协议，共 276 次。要求 `NATIVE`、顺序和参数无损，且没有正文候选。原生通道的对照不执行工具。
+
+这些计数验证固定数据上的协议边界。上游参考消息、厂商线上失败率、业务授权和执行结果应分别判断。
+
 ## 持续回归
 
 [GitHub Actions](../.github/workflows/regression.yml) 在推送、拉取请求、手动运行和每周一北京时间 09:17 的计划任务中执行 `mvn --batch-mode --no-transfer-progress verify`。随后用 [check_regression.py](../scripts/check_regression.py) 核对 Surefire 报告和固定语料。报告缺失、用例缺失、重复、跳过或失败都会使检查失败。可在本地用 `mvn verify && python3 scripts/check_regression.py` 复现。
 
 计划任务和手动运行还会单独对照上游 `main`。下载[上游分支压缩包](https://codeload.github.com/redd34/canitoolcall/tar.gz/refs/heads/main)后，可运行 `python3 scripts/import_canitoolcall.py --check /路径/canitoolcall-main.tar.gz`。此操作只读四个目录中用于回放的字段、来源和许可声明，既不执行上游代码，也不改写测试资源。其他目录、新模型族和不影响回放的字段不在检查范围内。
+
+Bellwether 使用 `python3 scripts/import_bellwether.py --check --tip`，只读上述 12 个文件和 LICENSE 并对照投影后的数据。新增的其他文件不自动纳入。已固定的回归不会在计划任务里被改写。
 
 上游有变化时，核对新增、移除、变更数量与具体样本，检查标记、误报和再分发条件。选定新提交后，再更新导入脚本的提交号、数量和已知标记，按下节步骤导入并审阅差异。上游暂时不可用只影响对照作业，固定语料仍独立回归。
 
@@ -34,3 +57,8 @@
 [上游声明](../src/test/resources/canitoolcall/THIRD_PARTY_NOTICES.md)涵盖整个上游仓库。这里仅包含四个目录对应的样本和相关许可文本，包括 [Apache-2.0](../src/test/resources/canitoolcall/LICENSE)、[DeepSeek MIT](../src/test/resources/canitoolcall/LICENSES/deepseek-MIT.txt)、[llama.cpp MIT](../src/test/resources/canitoolcall/LICENSES/llama.cpp-MIT.txt)、[Ollama MIT](../src/test/resources/canitoolcall/LICENSES/ollama-MIT.txt) 和 [GLM-5.3](../src/test/resources/canitoolcall/LICENSES/glm-5.3.txt)。8 条源自公开问题的短例保留 NOASSERTION 及其原链接。
 
 需要重建测试数据时，将[固定源码压缩包](https://codeload.github.com/redd34/canitoolcall/tar.gz/381a644482f1624318177b651e0b2da15aaf7a5f)保存在本地，在组件根目录运行 `python3 scripts/import_canitoolcall.py /路径/源码.tar.gz`。[导入脚本](../scripts/import_canitoolcall.py)只读取指定数据与声明，覆盖测试资源，输出样本数和 SHA-256。测试会校验摘要、唯一 ID 和分组数。升级样本时先审阅格式、许可和判定差异，再一起更新摘要与断言。
+
+
+### 更新 Bellwether
+
+[数据与许可说明](../src/test/resources/bellwether/README.md)和[导入脚本](../scripts/import_bellwether.py)记录上游、选择范围及字段变换。准备含上述文件和 LICENSE 的固定提交目录。执行 `python3 scripts/import_bellwether.py --check /路径/bellwether` 可只读核对，去掉 `--check` 后才会重新生成测试资源。投影文件 SHA-256 为 `a3a6895a70fb24a912d54002de014e9a5b67fe436430250c3bf93e30f82fa601`。有意升级时同时核对许可、来源、数量、摘要与两种模式的期望。测试资源不打入运行 JAR。

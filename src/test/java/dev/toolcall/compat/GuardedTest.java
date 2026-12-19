@@ -57,6 +57,55 @@ class GuardedTest {
         return text.chars().mapToObj(c -> String.valueOf((char) c)).toList();
     }
 
+    @Test
+    void providerBoundariesStopBeforeTheFirstCharacterEvenWithNoTools() {
+        for (String marker : List.of("<minimax:tool_call>", "]<]minimax[>[", "[TOOL_CALLS]",
+                "<|tool_calls_section_begin|>", "<|tool_call_argument_begin|>", "<|tool_call_end|>",
+                "<tool_call_begin>", "<tool_call_end>", "<tool_call_id>", "</tool_call_id>",
+                "<|open|>tools<|sep|>", "<|open|>call tool=", "<|close|>argument<|sep|>", "<ifm|tool_calls>",
+                "<｜tool_calls_begin｜>", "<｜GCML｜tool_calls>", "<|tool_call>", "<|python_tag|>",
+                "<|START_ACTION|>", "<|action_start|> <|plugin|>", "<|tool_call_start|>", "<|tools_prefix|>",
+                "<function name=", "<dots_function_call>", "<ernie:tool_call>", "<iquest_tool_call>",
+                "<zyphra_tool_call>", "<|start|>assistant<|channel|>commentary to=functions.",
+                "to=get.weather<|channel|>analysis <|constrain|>xml<|message|>",
+                "to=get.weather<|message|><atem:function_calls>", "<|message_model|>f<|content_invoke_tool_json|>")) {
+            for (String token : List.of(marker, marker.replace("<", "&lt;").replace(">", "&gt;"))) {
+                assertBlocked(units(BEFORE + token + AFTER), BEFORE, BlockReason.TOOL_MARKUP);
+                var seen = new StringBuilder();
+                var stream = guarded(Protocol.CHAT, Set.of(), seen::append);
+                var error = assertThrows(BlockedText.class, () -> stream.acceptData(delta(token + AFTER)), marker);
+                assertEquals(BlockReason.TOOL_MARKUP, error.reason(), marker);
+                assertTrue(seen.isEmpty(), marker);
+            }
+        }
+        assertBlocked(units(BEFORE + "[ lookup(id=7)]"), BEFORE, BlockReason.NAMED_CALL);
+        assertBlocked(units("{\"note\":\"\\u005bTOOL_CALLS]\"}"), "", BlockReason.TOOL_MARKUP);
+    }
+
+    @Test
+    void mixedHistoricalMarkersStopAtTheOpeningTag() {
+        for (String end : List.of("<tool_call_end>", "<|tool_call_end|>")) {
+            String raw = "<tool_call_begin><tool_call_id>demo</tool_call_id>" + end;
+            assertBlocked(units(raw), "", BlockReason.TOOL_MARKUP);
+            assertBlocked(List.of(BEFORE + raw + AFTER), BEFORE, BlockReason.TOOL_MARKUP);
+            assertEquals(raw, ContentTest.pieces(raw).text());
+        }
+    }
+
+    @Test
+    void ordinaryBracketsLinksAndStandaloneControlWordsStayVisible() {
+        for (String text : List.of("[lookup]", "[ lookups (x)]", "[TOOLKIT]", "]", "[]", "[1,2]",
+                "{\"list\":[{\"ok\":true}],\"v\":\"]\"}", "https://example.invalid/?to=support",
+                "to=docs.abc", "<|message_model|>demo", "<|open|>", "&lt;|close|&gt;",
+                "<|open|>toolshed", "<|channel|>normal", "to=f<|message|>hello", "结束 t")) {
+            var seen = new StringBuilder();
+            var stream = guarded(Protocol.CHAT, TOOLS, seen::append);
+            for (var part : units(text)) stream.acceptData(delta(part));
+            assertEquals(text, end(stream).text());
+            assertEquals(text, seen.toString());
+        }
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {"<｜tool▁calls▁begin｜>", "<｜tool▁call▁begin｜>", "<｜tool▁sep｜>",
             "<｜tool▁call▁end｜>", "<｜tool▁calls▁end｜>"})

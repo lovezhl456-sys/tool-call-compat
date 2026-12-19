@@ -24,7 +24,7 @@ jobs:
           distribution: temurin
           java-version: '21'
           cache: maven
-      - name: 运行兼容模式、严格模式及 CanIToolCall 回归
+      - name: 运行兼容模式、严格模式与两个社区语料集的回归
         run: mvn --batch-mode --no-transfer-progress verify
       - name: 确认社区回归没有被跳过
         run: python3 scripts/check_regression.py
@@ -42,3 +42,7 @@ jobs:
           curl --fail --silent --show-error --location --retry 2 --proto '=https' --max-time 60 --max-filesize 33554432 \
             https://codeload.github.com/redd34/canitoolcall/tar.gz/refs/heads/main -o "$RUNNER_TEMP/upstream.tar.gz"
           python3 scripts/import_canitoolcall.py --check "$RUNNER_TEMP/upstream.tar.gz"
+
+      - name: 只读对比 Bellwether 已选文件，变化时提示人工核对
+        if: ${{ !cancelled() }}
+        run: python3 scripts/import_bellwether.py --check --tip

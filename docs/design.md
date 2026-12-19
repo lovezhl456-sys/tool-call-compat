@@ -100,9 +100,27 @@ lookup({"id":"0007"})
 
 单轮缓冲受 `Limits` 限制。普通中文可立即交给回调，某些普通英文开头、结构化 JSON 或与工具同名的函数写法仍可能暂存。对象/对象数组按结构收齐才决定是否属于工具候选，超过限制会报错。该设计适用于响应有限的一轮交互。流式展示始终是暂定值，只有通过终态检查后才能将结果提交到工作流。测试验证了固定样本的切分一致性，没有承诺所有厂商新语法、零额外 CPU 或零误判。
 
+## 派发前校验的边界
+
+2026-12-19 增补。默认 `ArgumentChecks.validate` 继续处理常用结构约束。需要在本地排除未知约束时，使用 [DispatchSchema](../src/main/java/dev/toolcall/compat/DispatchSchema.java) 支持的两个增强入口。它们只对一份可信的工具定义工作，不下载外部文档，也不执行工具。
+
+| 约束 | 增强入口的处理 |
+|---|---|
+| 结构与组合 | 基础类型、类型数组、布尔 Schema、必填、枚举、常量、`allOf`、`anyOf`、`oneOf`、`not`。数字按数值比较，字符串不自动转换为数字或布尔值 |
+| 引用 | 支持 `#` 与以 `#/` 开始、指向当前文档中已登记子 Schema 的 JSON Pointer，含 `$defs`、`definitions`、`~0` 和 `~1`。拒绝远程引用、百分号编码的片段、未知目标和不消耗参数层级的循环 |
+| 对象与数组 | 显式属性与所有匹配的 `patternProperties` 同时约束，其他字段由 `additionalProperties` 控制。支持对象和数组大小、`prefixItems`、`items`、`uniqueItems`。要求顶层工具参数为对象 |
+| 值域 | 数字上下界和开区间，字符串按 Unicode 码点计长。正则支持字面量、基本字符类、简单重复和单层选择或可选分组。未加锚点时查找匹配片段。复杂正则、后顾、`multipleOf`、`if/then/else` 等在预检时拒绝 |
+| 注解 | `format`、示例、描述、默认值等不作为断言，也不会补值。显式 `$schema` 仅接受 2020-12 的标准 URI。参考[验证词汇](https://json-schema.org/draft/2020-12/json-schema-validation) |
+| 限制 | 单次最多 4,096 个 Schema 位置、96 层、65,536 单位遍历和匹配预算。单个正则最多 128 个 UTF-16 单元，分支及可变重复受限。预检保守拒绝部分必填无限递归，不能证明任意 Schema 一定有解 |
+
+宿主应按请求和工具定义限制输入体积。遇到不支持的规则、资源上限或参数错误，应停止派发或交由可信的完整验证器。不要把校验失败后的候选直接送往工具。对允许字面代码的输入，不应在组件中自动解码第二次转义或统一删掉控制字符。对只允许已解码文本的工具，可在该字段的 Schema 单独声明约束。
+
 ## 验证入口
 
 - [CommunityCorpusTest](../src/test/java/dev/toolcall/compat/CommunityCorpusTest.java) 对 255 条固定样本分别回放 Chat 和 Responses，检查首次阻断事件、已回调前缀和正常正文。见[数据和判定规则](community-tests.md)。
+- [BellwetherTest](../src/test/java/dev/toolcall/compat/BellwetherTest.java) 对固定的 106 条样本回放全部分片计划，同时核对两种模式及原生字段正例。
+- [ChatPartsTest](../src/test/java/dev/toolcall/compat/ChatPartsTest.java) 验证显式推理分离、跨部件标记及未启用时的原有边界。
+- [DispatchSchemaTest](../src/test/java/dev/toolcall/compat/DispatchSchemaTest.java) 对照基础校验、分支、循环引用、正则预算和参数类型。
 - [GuardedTest](../src/test/java/dev/toolcall/compat/GuardedTest.java) 覆盖命中事件时点、同片尾句、跨片及跨内容块标记、GLM 残片、嵌套 JSON、空工具集、流所有权和错误分类。
 - [ContentTest](../src/test/java/dev/toolcall/compat/ContentTest.java) 对 12 种格式逐个位置拆成两片，另做逐 UTF-16 单元切分。还包括普通文本、重叠前缀、文档示例、闭合符字面量和残片。
 - [ProtocolTest](../src/test/java/dev/toolcall/compat/ProtocolTest.java) 覆盖多路调用、终态、SSE 任意字节边界、严格 JSON、资源限制、并发隔离和独立复核。

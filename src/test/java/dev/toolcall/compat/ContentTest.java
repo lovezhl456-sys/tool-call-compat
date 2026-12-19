@@ -166,6 +166,18 @@ class ContentTest {
     }
 
     @Test
+    void ambiguousParameterKeepsItsOriginalCandidateAndWarnsTheCaller() {
+        String nested = "甲 a<b><｜DSML｜parameter name=\"day\" string=\"true\">乙";
+        var result = pieces(codeUnits(DSML.replace("甲", nested)));
+        assertEquals(Kind.REVIEW, result.kind());
+        assertEquals(nested, firstArgument(result));
+        assertTrue(result.notices().contains(Notice.AMBIGUOUS_PARAMETER));
+        assertTrue(result.calls().isEmpty());
+        assertFalse(pieces(DSML.replace("甲", "a < b && c > d")).notices().contains(Notice.AMBIGUOUS_PARAMETER));
+        assertTrue(pieces(XML.replace("甲", "甲<parameter=y>乙")).notices().contains(Notice.AMBIGUOUS_PARAMETER));
+    }
+
+    @Test
     void unmappedAndInvalidArguments() {
         String unknown = CALL.replace("lookup", "not_registered");
         String duplicate = XML.replace("</function>", "<parameter=x>乙</parameter></function>");

@@ -50,6 +50,19 @@ class ProtocolTest {
     }
 
     @Test
+    void repeatedSlotInOneDeltaIsDistinctFromOrdinaryContinuation() {
+        var open = part(0, "A", "lookup", "{");
+        var close = part(0, "A", null, "}");
+        var joined = nativeResult(frame(open, close));
+        var separate = nativeResult(frame(open), frame(close));
+        assertEquals(separate.calls(), joined.calls());
+        assertEquals(Set.of(Notice.DUPLICATE_DELTA_INDEX), joined.notices());
+        assertTrue(separate.notices().isEmpty());
+        assertEquals(Code.CONFLICT, assertThrows(Failure.class, () ->
+                nativeResult(frame(open, part(0, "B", null, "}")))).code());
+    }
+
+    @Test
     void interleavedStreamingAndUsage() {
         var stream = session(
                 frame(part(0, "A", "lookup", "{\"x\":"), part(1, "B", "echo", "{")),

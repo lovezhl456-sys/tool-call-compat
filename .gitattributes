@@ -1,2 +1,4 @@
 *.sse text eol=lf whitespace=-blank-at-eof
 /src/test/resources/canitoolcall/cases.jsonl text eol=lf
+/src/test/resources/bellwether/cases.jsonl text eol=lf
+/src/test/resources/bellwether/LICENSE text eol=lf

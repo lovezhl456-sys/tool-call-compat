@@ -24,7 +24,10 @@ final class XmlCapture implements Capture {
     private static final Pattern PARAMETER = Pattern.compile("parameter=" + NAME);
     private static final Pattern NAMED_PARAMETER = Pattern.compile("parameter" + QUOTED_NAME
             + "(?:\\s+string\\s*=\\s*(?<quote>['\"])(?<string>true|false)\\k<quote>)?");
-    private static final Pattern DSML = Pattern.compile("^(?:｜DSML｜|｜｜DSML｜｜|\\|DSML\\||\\|\\|DSML\\|\\|)\\s*");
+    private static final String DSML_PREFIX = "(?:｜DSML｜|｜｜DSML｜｜|\\|DSML\\||\\|\\|DSML\\|\\|)\\s*";
+    private static final Pattern DSML = Pattern.compile("^" + DSML_PREFIX);
+    private static final Pattern NESTED_PARAMETER = Pattern.compile("<(?:" + DSML_PREFIX + ")?(?:"
+            + NAMED_PARAMETER.pattern() + "|parameter=[a-zA-Z0-9_.:-]{1,128})>");
 
     private final ToolCallStream stream;
     private final List<Candidate> calls = new ArrayList<>();
@@ -171,6 +174,8 @@ final class XmlCapture implements Capture {
     }
 
     private void putParameter(String raw) {
+        // 参数缺失闭合符和字面示例在这里不可区分。原样保留候选并提示宿主，不猜测第二个参数。
+        if (NESTED_PARAMETER.matcher(raw).find()) stream.notices.add(Notice.AMBIGUOUS_PARAMETER);
         String data = decodeValue(raw);
         if ("false".equals(stringFlag)) {
             arguments.set(parameter, Json.parse(data, Code.BAD_ARGUMENTS));

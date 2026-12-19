@@ -82,6 +82,28 @@ final class ContentFilter {
             for (String tag : List.of("<arg_key>", "</arg_key>", "<arg_value>", "</arg_value>")) {
                 add.accept(tag, Type.ORPHAN);
             }
+            // 这里仅登记可高置信识别的协议边界，不把这些方言变成可执行候选。
+            for (String name : List.of("minimax:tool_call", "dots_function_call", "ernie:tool_call",
+                    "iquest_tool_call", "zyphra_tool_call", "ifm|tool_calls", "ifm|tool_call",
+                    "｜GCML｜tool_calls", "atem:function_calls")) {
+                add.accept("<" + name + ">", Type.ORPHAN);
+                add.accept("</" + name + ">", Type.ORPHAN);
+            }
+            // Kimi K2/K3、MiniMax M3 等。open、sep 或 message 自身不是工具标记。
+            for (String tag : List.of(
+                    "<|tool_calls_section_begin|>", "<|tool_calls_section_end|>", "<|tool_call_begin|>",
+                    "<|tool_call_end|>", "<|tool_call_argument_begin|>", "<|tool_call_start|>",
+                    "<tool_call_begin>", "<tool_call_end>", "<tool_call_id>", "</tool_call_id>",
+                    "<|open|>tools<|sep|>", "<|open|>call tool=", "<|open|>argument key=",
+                    "<|close|>call<|sep|>", "<|close|>argument<|sep|>", "<|close|>tools<|sep|>",
+                    "]<]minimax[>[", "[TOOL_CALLS]", "<|tools_prefix|>", "<|tools_suffix|>",
+                    "<|START_ACTION|>", "<|END_ACTION|>", "<|action_start|> <|plugin|>", "<|action_start|><|plugin|>",
+                    "<|tool_call>", "<tool_call|>", "<|python_tag|>", "<|content_invoke_tool_json|>",
+                    "<|start|>assistant<|channel|>commentary to=functions.", "<|channel|>commentary to=functions.",
+                    "<function name=", "<｜tool_calls_begin｜>", "<｜tool_calls_end｜>", "<｜tool_call_begin｜>",
+                    "<｜tool_call_end｜>", "<｜tool_sep｜>")) {
+                add.accept(tag, Type.ORPHAN);
+            }
             // DeepSeek V3 / V3.1。标记中的「｜」和「▁」须按原字符匹配。
             // 单独出现的分隔符和结束标记也要拦住，兼容模式的解析语法保持不变。
             for (String tag : List.of("<｜tool▁calls▁begin｜>", "<｜tool▁call▁begin｜>", "<｜tool▁sep｜>",
@@ -184,14 +206,21 @@ final class ContentFilter {
     /** 返回 false 时必须保留当前位置，等下一片消除歧义。 */
     private boolean checkGuardedPrefix(CharSequence text, int start, boolean eof) {
         char first = text.charAt(start);
-        boolean tag = first == '<' || first == '&';
+        // JSON 数组的括号先由捕获器处理，解码后的字符串仍走相同检查。
+        boolean bracket = (first == '[' || first == ']') && (capture == null || text != raw);
+        boolean tag = first == '<' || first == '&' || bracket;
+        if (first == 't' && nameBoundary(text, start)
+                && !checkRecipient(text, start, eof, "to=", RECIPIENT_END)) return false;
+        if (first == '<' && !checkRecipient(text, start, eof, "<|message_model|>", INVOCATION_END)) return false;
+        if (first == '&' && !checkRecipient(text, start, eof, "&lt;|message_model|&gt;", INVOCATION_END)) return false;
         if (!tag && (!names.next.containsKey(first) || !nameBoundary(text, start))) return true;
         Prefix node = (tag ? GUARDED_TAGS : names).match(text, start);
         if (node == null) return true;
         if (node.type == null) {
             if (!eof) return false;
             // 普通工具名、单独的 & 或未拼完整的实体不算工具标记。
-            if (!tag || (first == '&' && text.length() - start < 4)) return true;
+            if (!tag || (first == '&' && text.length() - start < 4) || (bracket && text.length() - start < 4)) return true;
+            if (NEUTRAL_TOKENS.contains(text.subSequence(start, text.length()).toString())) return true;
             throw block(BlockReason.PARTIAL_MARKUP);
         }
         if (tag) throw block(BlockReason.TOOL_MARKUP);
@@ -199,6 +228,40 @@ final class ContentFilter {
         if (delimiter == text.length()) return eof;
         char next = text.charAt(delimiter);
         if (next == '(' || next == '{') throw block(BlockReason.NAMED_CALL);
+        return true;
+    }
+
+    private static final List<String> NEUTRAL_TOKENS = withEntities("<|open|>", "<|close|>", "<|start|>", "<|channel|>");
+    private static final List<String> RECIPIENT_END = withEntities(
+            "<|channel|>analysis <|constrain|>xml<|message|>", "<|message|><atem:function_calls>");
+    private static final List<String> INVOCATION_END = withEntities("<|content_invoke_tool_json|>");
+
+    private static List<String> withEntities(String... words) {
+        var all = new ArrayList<>(List.of(words));
+        for (String word : words) all.add(word.replace("<", "&lt;").replace(">", "&gt;"));
+        return List.copyOf(all);
+    }
+
+    // 某些路由格式把函数名夹在标记中。必须同时看到专用尾标，普通 to= 和模型消息照常透传。
+    private boolean checkRecipient(CharSequence text, int at, boolean eof, String head, List<String> tails) {
+        for (int i = 0; i < head.length(); i++) {
+            if (at == text.length()) return eof;
+            if (text.charAt(at++) != head.charAt(i)) return true;
+        }
+        int start = at;
+        while (at < text.length() && at - start < 128) {
+            char c = text.charAt(at);
+            if (!Character.isLetterOrDigit(c) && "_.:-".indexOf(c) < 0) break;
+            at++;
+        }
+        if (at == text.length()) return eof;
+        if (at == start) return true;
+        for (String tail : tails) {
+            int i = 0;
+            while (i < tail.length() && at + i < text.length() && text.charAt(at + i) == tail.charAt(i)) i++;
+            if (i == tail.length()) throw block(BlockReason.TOOL_MARKUP);
+            if (at + i == text.length() && !eof) return false;
+        }
         return true;
     }
 
@@ -224,6 +287,9 @@ final class ContentFilter {
     private Step scanJsonStart(char opening, boolean eof) {
         int next = skipSpace(raw, cursor + 1);
         if (next == raw.length()) return eof ? advance() : Step.NEED_MORE;
+        // Python 风格 [foo(...)]：如果起始名称可能匹配本次工具，连同左括号一起暂存。
+        if (guarded && opening == '[' && names.next.containsKey(raw.charAt(next))
+                && !checkGuardedPrefix(raw, next, eof)) return Step.NEED_MORE;
         // 裸 JSON 只检查非空对象和以对象开头的数组。
         char expected = opening == '{' ? '"' : '{';
         if (raw.charAt(next) != expected) return advance();

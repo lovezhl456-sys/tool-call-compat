@@ -25,10 +25,11 @@ public final class ToolCallStream {
 
     public enum Code {
         PROTOCOL, INCOMPLETE, LIMIT, REFUSAL, UPSTREAM, FINISH_REASON,
-        BAD_ID, BAD_ARGUMENTS, UNLISTED_TOOL, CONFLICT, PARTIAL_MARKUP
+        BAD_ID, BAD_ARGUMENTS, UNLISTED_TOOL, CONFLICT, PARTIAL_MARKUP, UNSUPPORTED_SCHEMA
     }
     public enum Notice {
-        EMPTY_DELTA_ID, IMPLICIT_INDEX, STOP_WITH_CALLS, MIRRORED_TEXT, TEXT_CANDIDATE
+        EMPTY_DELTA_ID, IMPLICIT_INDEX, STOP_WITH_CALLS, MIRRORED_TEXT, TEXT_CANDIDATE,
+        AMBIGUOUS_PARAMETER, DUPLICATE_DELTA_INDEX
     }
 
     /** 正文中的阻断信号。PARTIAL_MARKUP 表示流结束时仍无法排除的残片。 */
@@ -150,6 +151,28 @@ public final class ToolCallStream {
             case CHAT -> new ChatFrames(this);
             case RESPONSES -> new ResponseFrames(this);
         };
+    }
+
+    /** 明确接受由 text 和 think 部件组成的 Chat content 数组。默认仍只接收字符串或空内容。 */
+    public ToolCallStream allowChatParts() {
+        chatBeforeInput().allowParts();
+        return this;
+    }
+
+    private ChatFrames chatBeforeInput() {
+        checkEmpty();
+        if (!(frames instanceof ChatFrames chat)) throw new IllegalStateException("Chat only");
+        return chat;
+    }
+
+    /**
+     * 对确定将推理放在正文开头的 Chat 服务，显式拆分首个完整的 &lt;think&gt; 段。
+     * 在输入任何事件前调用。推理只进入 responseJson 的 reasoning_content。
+     * 正文中的普通示例不自动开启此选项，未闭合的推理段不能产生有效终态。
+     */
+    public ToolCallStream separateLeadingThink() {
+        chatBeforeInput().separateLeadingThink();
+        return this;
     }
 
     /** 已有 SSE 模块从此处接入，一次传入完整事件的 data，保留 [DONE]。 */

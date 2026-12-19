@@ -85,7 +85,7 @@ class CommunityCorpusTest {
         assertEquals(row.text, visible.toString(), mode);
     }
 
-    private static Result completeResponse(ToolCallStream stream, String text) {
+    static Result completeResponse(ToolCallStream stream, String text) {
         var event = Json.obj().put("type", "response.completed");
         event.putObject("response").put("status", "completed").putArray("output")
                 .addObject().put("type", "message").put("role", "assistant")

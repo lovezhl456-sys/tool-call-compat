@@ -31,6 +31,21 @@ public final class ToolCallStream {
         EMPTY_DELTA_ID, IMPLICIT_INDEX, STOP_WITH_CALLS, MIRRORED_TEXT, TEXT_CANDIDATE
     }
 
+    /** 正文中的阻断信号。PARTIAL_MARKUP 表示流结束时仍无法排除的残片。 */
+    public enum BlockReason { TOOL_MARKUP, TOOL_JSON, NAMED_CALL, PARTIAL_MARKUP }
+
+    /** 严格模式已经停止本次生成。只携带原因，不提供原文、候选或执行授权。 */
+    public static final class BlockedText extends RuntimeException {
+        private final BlockReason reason;
+
+        BlockedText(BlockReason reason) {
+            super("Blocked text: " + reason.name());
+            this.reason = reason;
+        }
+
+        public BlockReason reason() { return reason; }
+    }
+
     /** 不拼接原始响应或上游异常，避免在日志中产生参数、密钥或推理原文。 */
     public static final class Failure extends IllegalArgumentException {
         private final Code code;
@@ -110,13 +125,27 @@ public final class ToolCallStream {
     }
 
     public ToolCallStream(Protocol protocol, Set<String> tools, Consumer<String> onText, Limits limits) {
+        this(protocol, tools, onText, limits, false);
+    }
+
+    /** 严格模式。命中工具正文时抛出 BlockedText，已回调的前缀无法撤回。 */
+    public static ToolCallStream guarded(Protocol protocol, Set<String> tools, Consumer<String> onText) {
+        return guarded(protocol, tools, onText, Limits.DEFAULT);
+    }
+
+    /** 使用指定限制。取消请求、关闭输入流和选择备用模型仍由调用方负责。 */
+    public static ToolCallStream guarded(Protocol protocol, Set<String> tools, Consumer<String> onText, Limits limits) {
+        return new ToolCallStream(protocol, tools, onText, limits, true);
+    }
+
+    private ToolCallStream(Protocol protocol, Set<String> tools, Consumer<String> onText, Limits limits, boolean guarded) {
         Objects.requireNonNull(protocol);
         this.tools = Set.copyOf(tools);
         if (this.tools.size() > 1024 || this.tools.stream().anyMatch(s -> !s.matches("[a-zA-Z0-9_.:-]{1,128}"))) {
             throw new IllegalArgumentException("tool names");
         }
         this.limits = Objects.requireNonNull(limits);
-        filter = new ContentFilter(this, Objects.requireNonNull(onText));
+        filter = new ContentFilter(this, Objects.requireNonNull(onText), guarded);
         frames = switch (protocol) {
             case CHAT -> new ChatFrames(this);
             case RESPONSES -> new ResponseFrames(this);

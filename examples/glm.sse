@@ -1,0 +1,10 @@
+: synthetic GLM-style markup in Chat content
+
+data: {"choices":[{"index":0,"delta":{"role":"assistant","content":"我查一下。<too"}}]}
+
+data: {"choices":[{"index":0,"delta":{"content":"l_call>"}}]}
+
+data: {"choices":[{"index":0,"delta":{"content":"lookup<arg_key>id</arg_key><arg_value>0007</arg_value></tool_call>已办理。"},"finish_reason":"stop"}]}
+
+data: [DONE]
+

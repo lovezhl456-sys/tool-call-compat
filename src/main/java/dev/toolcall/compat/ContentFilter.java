@@ -4,6 +4,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 
 import static dev.toolcall.compat.ToolCallStream.*;
@@ -15,12 +16,15 @@ final class ContentFilter {
     private record Span(int start, int end) {}
 
     private static final String EXAMPLE_END = "</example>";
+    private static final String SEPARATORS = " \t\n\r";
     private static final int MAX_LOOKAHEAD = 512;
-    private static final Prefix TAGS = buildTags();
+    private static final Prefix TAGS = buildTags(false);
+    private static final Prefix GUARDED_TAGS = buildTags(true);
 
     private static final class Prefix {
         final Map<Character, Prefix> next = new HashMap<>();
         Type type;
+        int length;
 
         void add(String word, Type type) {
             Prefix node = this;
@@ -28,34 +32,69 @@ final class ContentFilter {
                 node = node.next.computeIfAbsent(word.charAt(i), ignored -> new Prefix());
             }
             node.type = type;
+            node.length = word.length();
+        }
+
+        // 未命中返回 null。命中不完整的前缀时，返回的节点还没有 type。
+        Prefix match(CharSequence text, int start) {
+            Prefix node = this;
+            for (int i = start; i < text.length() && node.type == null; i++) {
+                node = node.next.get(text.charAt(i));
+                if (node == null) break;
+            }
+            return node;
         }
     }
 
-    private static Prefix buildTags() {
+    private static Prefix buildTags(boolean guarded) {
         var tags = new Prefix();
+        // 两种模式共用工具标记。严格模式还检查正文中的 HTML 实体形式。
+        BiConsumer<String, Type> add = (word, type) -> {
+            tags.add(word, type);
+            if (!guarded) return;
+            tags.add(word.replace("<", "&lt;").replace(">", "&gt;"), type);
+            if (word.endsWith(">")) {
+                // 确认标签名后的空白即阻断，不等属性或右尖括号。
+                for (char separator : SEPARATORS.toCharArray()) {
+                    tags.add(word.substring(0, word.length() - 1) + separator, type);
+                }
+            }
+        };
         for (String tag : List.of("tool_call", "tool_calls", "qwen:tool_call", "function_calls")) {
-            tags.add("<" + tag + ">", Type.XML);
-            tags.add("</" + tag + ">", Type.ORPHAN);
+            add.accept("<" + tag + ">", Type.XML);
+            add.accept("</" + tag + ">", Type.ORPHAN);
         }
-        tags.add("<function=", Type.XML);
-        for (char separator : new char[]{' ', '\t', '\n', '\r'}) {
-            tags.add("<invoke" + separator, Type.XML);
-            tags.add("<example" + separator, Type.EXAMPLE);
+        add.accept("<function=", Type.XML);
+        for (char separator : SEPARATORS.toCharArray()) {
+            add.accept("<invoke" + separator, Type.XML);
+            if (!guarded) tags.add("<example" + separator, Type.EXAMPLE);
         }
-        tags.add("<example>", Type.EXAMPLE);
+        if (!guarded) tags.add("<example>", Type.EXAMPLE);
         for (String prefix : List.of("｜DSML｜", "｜｜DSML｜｜", "|DSML|", "||DSML||")) {
-            tags.add("<" + prefix, Type.XML);
-            tags.add("</" + prefix, Type.ORPHAN);
+            add.accept("<" + prefix, Type.XML);
+            add.accept("</" + prefix, Type.ORPHAN);
         }
         for (String tag : List.of("<previous_tool_call>", "</previous_tool_call>", "</function>",
                 "</invoke>", "</parameter>", "<parameter=", "<parameter name=")) {
-            tags.add(tag, Type.ORPHAN);
+            add.accept(tag, Type.ORPHAN);
+        }
+        if (guarded) {
+            for (String tag : List.of("<arg_key>", "</arg_key>", "<arg_value>", "</arg_value>")) {
+                add.accept(tag, Type.ORPHAN);
+            }
+            // DeepSeek V3 / V3.1。标记中的「｜」和「▁」须按原字符匹配。
+            // 单独出现的分隔符和结束标记也要拦住，兼容模式的解析语法保持不变。
+            for (String tag : List.of("<｜tool▁calls▁begin｜>", "<｜tool▁call▁begin｜>", "<｜tool▁sep｜>",
+                    "<｜tool▁call▁end｜>", "<｜tool▁calls▁end｜>")) {
+                add.accept(tag, Type.ORPHAN);
+            }
         }
         return tags;
     }
 
     private final ToolCallStream stream;
     private final Consumer<String> sink;
+    private final boolean guarded;
     private final Prefix names = new Prefix();
     private final StringBuilder raw = new StringBuilder();
     private final StringBuilder clean = new StringBuilder();
@@ -72,12 +111,16 @@ final class ContentFilter {
     private char fenceChar;
     private boolean lineFence;
 
-    ContentFilter(ToolCallStream stream, Consumer<String> sink) {
+    ContentFilter(ToolCallStream stream, Consumer<String> sink, boolean guarded) {
         this.stream = stream;
         this.sink = sink;
+        this.guarded = guarded;
         for (String tool : stream.tools) {
             names.add(tool + "{", Type.NAME);
             names.add(tool + "(", Type.NAME);
+            if (guarded) {
+                for (char separator : SEPARATORS.toCharArray()) names.add(tool + separator, Type.NAME);
+            }
         }
     }
 
@@ -88,6 +131,7 @@ final class ContentFilter {
 
     String finish() {
         scan(true);
+        if (guarded && capture != null) throw new BlockedText(BlockReason.PARTIAL_MARKUP);
         if (capture != null) throw fail(Code.PARTIAL_MARKUP);
         String text = clean.toString();
         Json.checkUnicode(text);
@@ -111,8 +155,10 @@ final class ContentFilter {
     }
 
     private void scan(boolean eof) {
-        if (stream.tools.isEmpty()) cursor = raw.length();
+        if (!guarded && stream.tools.isEmpty()) cursor = raw.length();
         while (cursor < raw.length()) {
+            // 在任何旁路和 JSON 捕获之前检查。命中即终止，不扫描同片尾句。
+            if (guarded && !checkGuardedPrefix(raw, cursor, eof)) break;
             if (capture != null) {
                 consumeCapture();
             } else if (scanText(eof) == Step.NEED_MORE) {
@@ -124,13 +170,50 @@ final class ContentFilter {
 
     private Step scanText(boolean eof) {
         char c = raw.charAt(cursor);
-        if (c == '`' || c == '~') return scanCodeDelimiter(c, eof);
-        if (fenceLength > 0) return advance();
-        if (inExample) return scanExample(eof);
+        if (!guarded) {
+            if (c == '`' || c == '~') return scanCodeDelimiter(c, eof);
+            if (fenceLength > 0) return advance();
+            if (inExample) return scanExample(eof);
+            if (c == '<') return scanPrefix(TAGS, eof);
+            if (names.next.containsKey(c) && nameBoundary(raw, cursor)) return scanPrefix(names, eof);
+        }
         if (c == '{' || c == '[') return scanJsonStart(c, eof);
-        if (c == '<') return scanPrefix(TAGS, eof);
-        if (names.next.containsKey(c) && atWordBoundary()) return scanPrefix(names, eof);
         return advance();
+    }
+
+    /** 返回 false 时必须保留当前位置，等下一片消除歧义。 */
+    private boolean checkGuardedPrefix(CharSequence text, int start, boolean eof) {
+        char first = text.charAt(start);
+        boolean tag = first == '<' || first == '&';
+        if (!tag && (!names.next.containsKey(first) || !nameBoundary(text, start))) return true;
+        Prefix node = (tag ? GUARDED_TAGS : names).match(text, start);
+        if (node == null) return true;
+        if (node.type == null) {
+            if (!eof) return false;
+            // 普通工具名、单独的 & 或未拼完整的实体不算工具标记。
+            if (!tag || (first == '&' && text.length() - start < 4)) return true;
+            throw block(BlockReason.PARTIAL_MARKUP);
+        }
+        if (tag) throw block(BlockReason.TOOL_MARKUP);
+        int delimiter = skipSpace(text, start + node.length - 1);
+        if (delimiter == text.length()) return eof;
+        char next = text.charAt(delimiter);
+        if (next == '(' || next == '{') throw block(BlockReason.NAMED_CALL);
+        return true;
+    }
+
+    private BlockedText block(BlockReason reason) {
+        // 捕获中的 JSON 尚未确定是否含工具，不能把其中任何字符发给下游。
+        if (capture == null) flushText();
+        return new BlockedText(reason);
+    }
+
+    private boolean nameBoundary(CharSequence text, int start) {
+        if (start == 0) return true;
+        char previous = text.charAt(start - 1);
+        // 中文与 ASCII 工具名之间常常没有空格。
+        if (guarded && previous > 127) return true;
+        return !Character.isLetterOrDigit(previous) && previous != '_' && previous != '-';
     }
 
     private Step advance() {
@@ -139,28 +222,29 @@ final class ContentFilter {
     }
 
     private Step scanJsonStart(char opening, boolean eof) {
-        int next = skipSpace(cursor + 1);
+        int next = skipSpace(raw, cursor + 1);
         if (next == raw.length()) return eof ? advance() : Step.NEED_MORE;
         // 裸 JSON 只检查非空对象和以对象开头的数组。
         char expected = opening == '{' ? '"' : '{';
         if (raw.charAt(next) != expected) return advance();
-        beginCapture(new Capture.Bare(null, false, stream));
+        beginCapture(guarded ? new GuardedJson(this::checkJsonText) : new Capture.Bare(null, false, stream));
         return Step.ADVANCED;
     }
 
+    private void checkJsonText(String decoded) {
+        for (int i = 0; i < decoded.length(); i++) checkGuardedPrefix(decoded, i, true);
+    }
+
     private Step scanPrefix(Prefix root, boolean eof) {
-        Prefix node = root;
-        int end = cursor;
-        while (end < raw.length() && node.type == null) {
-            node = node.next.get(raw.charAt(end++));
-            // 只放行一个起点。比如 <<to 的第二个小于号可能仍然是标签开头。
-            if (node == null) return advance();
-        }
+        Prefix node = root.match(raw, cursor);
+        // 只放行一个起点。比如 <<to 的第二个小于号可能仍然是标签开头。
+        if (node == null) return advance();
         if (node.type == null) {
             if (!eof) return Step.NEED_MORE;
-            if (root == TAGS && end - cursor >= 3) throw fail(Code.PARTIAL_MARKUP);
+            if (root == TAGS && raw.length() - cursor >= 3) throw fail(Code.PARTIAL_MARKUP);
             return advance();
         }
+        int end = cursor + node.length;
         switch (node.type) {
             case ORPHAN -> throw fail(Code.PARTIAL_MARKUP);
             case EXAMPLE -> {
@@ -176,7 +260,7 @@ final class ContentFilter {
     private Step scanNamedCall(int end, boolean eof) {
         boolean parenthesized = raw.charAt(end - 1) == '(';
         if (parenthesized) {
-            int next = skipSpace(end);
+            int next = skipSpace(raw, end);
             if (next == raw.length()) return eof ? advance() : Step.NEED_MORE;
             if (raw.charAt(next) != '{') return advance();
         }
@@ -222,15 +306,9 @@ final class ContentFilter {
         sink.accept(delta);
     }
 
-    private boolean atWordBoundary() {
-        if (cursor == 0) return true;
-        char previous = raw.charAt(cursor - 1);
-        return !Character.isLetterOrDigit(previous) && previous != '_' && previous != '-';
-    }
-
-    private int skipSpace(int offset) {
+    private static int skipSpace(CharSequence text, int offset) {
         int i = offset;
-        while (i < raw.length() && Character.isWhitespace(raw.charAt(i))) {
+        while (i < text.length() && Character.isWhitespace(text.charAt(i))) {
             if (i - offset >= MAX_LOOKAHEAD) throw fail(Code.LIMIT);
             i++;
         }

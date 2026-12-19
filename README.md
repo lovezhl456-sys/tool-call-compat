@@ -2,15 +2,18 @@
 
 给 **JDK 21** 的 SSE 客户端加一层工具调用解析。支持 Qwen 百炼兼容接口、DeepSeek、OpenAI Chat Completions 和 OpenAI Responses 的函数工具。库只消费响应，网络请求、密钥、授权和工具执行都由宿主负责。
 
-例如上游分三次把工具标签混入正文，已确定的普通文本会当片交付。只有可能属于工具的部分需要继续判断。
+**0.2.1 的严格模式补齐了 DeepSeek V3 和 V3.1 的旧式工具标记。** 原构造器继续使用兼容模式。需要中止异常正文时，改用 `ToolCallStream.guarded(...)`。备用模型由调用方选择，组件不会发起请求或自动重试。
 
-| 收到的正文增量 | 本次正文回调 |
-|---|---|
-| `开始查询。<to` | `开始查询。` |
-| `ol_call><function=lookup><parameter=id>0007</parameter>` | 无 |
-| `</function></tool_call>请稍候。` | `请稍候。` |
+同一份 [Qwen 合成输入](examples/qwen.sse) 在两种模式下的表现如下。
 
-终态为 `REVIEW`，拿到一个 `lookup` 候选，参数是 `{"id":"0007"}`。缺少原生调用 ID，不能直接执行。完整输入见 [qwen.sse](examples/qwen.sse)。
+| 收到的正文增量 | 兼容模式 | 严格模式 |
+|---|---|---|
+| `开始查询。<to` | 回调“开始查询。” | 回调“开始查询。” |
+| `ol_call><function=lookup><parameter=id>0007</parameter>` | 暂存候选 | 识别出 `<tool_call>` 后立即抛出 `BlockedText` |
+| `</function></tool_call>请稍候。` | 回调“请稍候。” | 实例已关闭，丢弃后续事件 |
+| 结束 | `REVIEW`，有一个待核对的 `lookup` 候选 | 不产生结果或候选 |
+
+要完整核对候选或保留代码示例，选兼容模式。要在检测到工具语法时尽早停止外发，选[严格模式](#严格模式与备用模型)。两种模式下，已交付的前缀都无法由组件撤回。
 
 [设计与异常证据](docs/design.md) · [接入类](src/main/java/dev/toolcall/compat/ToolCallStream.java) · [离线示例](examples/ReadStream.java) · [敏感数据与日志](SECURITY.md)
 
@@ -23,7 +26,7 @@ git clone https://github.com/lovezhl456-sys/tool-call-compat.git
 cd tool-call-compat
 mvn clean install
 mvn org.apache.maven.plugins:maven-dependency-plugin:3.11.0:build-classpath -Dmdep.outputFile=target/classpath.txt -DincludeScope=runtime
-CP="target/tool-call-compat-0.1.1.jar:$(cat target/classpath.txt)"
+CP="target/tool-call-compat-0.2.1.jar:$(cat target/classpath.txt)"
 java --class-path "$CP" examples/ReadStream.java chat < examples/chat.sse
 java --class-path "$CP" examples/ReadStream.java chat --show-text < examples/qwen.sse
 java --class-path "$CP" examples/ReadStream.java chat < examples/deepseek.sse
@@ -31,6 +34,13 @@ java --class-path "$CP" examples/ReadStream.java responses < examples/responses.
 ~~~
 
 结果依次为 `NATIVE`、`REVIEW`、`REVIEW`、`NATIVE`，数量均为 1。只有第二条命令开启了 `--show-text`，会额外打印“开始查询。请稍候。”。默认仅显示类别和数量，避免把业务正文写入终端日志。
+
+下面用[调用方示例](examples/GuardedFallback.java)演示严格模式。第一条由调用方换到返回原生工具请求的备用响应，第二条的两个响应都被阻断。示例只读合成文件，不执行工具。
+
+~~~sh
+java --class-path "$CP" examples/GuardedFallback.java examples/qwen.sse examples/chat.sse
+java --class-path "$CP" examples/GuardedFallback.java examples/qwen.sse examples/glm.sse
+~~~
 
 ## 接到自己的 SSE 模块
 
@@ -40,7 +50,7 @@ java --class-path "$CP" examples/ReadStream.java responses < examples/responses.
 <dependency>
   <groupId>dev.toolcall</groupId>
   <artifactId>tool-call-compat</artifactId>
-  <version>0.1.1</version>
+  <version>0.2.1</version>
 </dependency>
 ~~~
 
@@ -81,6 +91,40 @@ public final class ChatTurn {
 
 `readSse` 和 `readJson` 直接返回结果，无需再调用 `finish()`。调用方负责 HTTP 状态检查、整轮超时、取消和关闭底层流。使用 Responses 时换成 `Protocol.RESPONSES`。
 
+### 严格模式与备用模型
+
+三个输入入口都支持严格模式。可以省略最后的限制参数。以下示例使用空回调，等待完整结果再决定能否播出。调用方捕获 `ToolCallStream.BlockedText` 时，可以读取 `reason()`，无需接触原文。
+
+~~~java
+import dev.toolcall.compat.ToolCallStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.util.Set;
+
+final class GuardedTurn {
+    static ToolCallStream.Result read(InputStream body, Set<String> allowedTools)
+            throws IOException {
+        try (body) {
+            return ToolCallStream.guarded(ToolCallStream.Protocol.CHAT, allowedTools,
+                    ignored -> {}, ToolCallStream.Limits.DEFAULT).readSse(body);
+        }
+    }
+}
+~~~
+
+| `BlockedText.reason()` | 触发条件 |
+|---|---|
+| `TOOL_MARKUP` | 已知 XML、DSML、DeepSeek V3/V3.1 旧式标记或 GLM 参数标签，含支持的 HTML 实体写法。即使处于代码或示例中也检查 |
+| `NAMED_CALL` | 本轮登记的工具名后出现 `(` 或 `{`，中间允许空白。像 `lookup(id=7)` 这样的写法也会触发 |
+| `TOOL_JSON` | 正文中的 JSON 对象或对象数组含调用结构。先收齐结构再判断，普通业务 JSON 原样保留 |
+| `PARTIAL_MARKUP` | 协议正常结束，但正文仍有可疑标签前缀或正在捕获的 JSON 残片。该原因表示不确定 |
+
+命中时会同步抛出异常并关闭解析实例。该片余下的正文和后续事件都不会再回调。已解帧的客户端要在 `acceptData` 和 `finish` 外层都处理阻断。底层输入仍由调用方关闭。普通协议错误、超限、拒绝和 I/O 错误仍走原有异常路径。
+
+1. 调用方停止旧尝试，取消上游并丢弃未提交的草稿。对已播放的前缀单独记录进度。涉及成功承诺的回复应等业务回执再播。
+2. 检查用户意图、业务操作是否已派发和时间预算。状态未知先查证。允许切换时，用已确认的上下文和新的解析实例请求备用模型。避免把异常正文加入历史。
+3. 严格模式会在看到完整镜像前中止，因此没有候选供 `matches` 复核。备用模型的原生调用仍须独立检查。若需要对照两次请求，使用兼容模式和下方的独立复核流程。
+
 ### 根据终态处理
 
 | `result.kind()` | 可读取的内容 | 调用方的处理 |
@@ -106,8 +150,9 @@ public final class ChatTurn {
 
 - 单轮只接收一个选择（`n=1`），可以交错返回多个函数调用。多个 choice、平台内置工具、旧版无调用 ID 的 `function_call` 不在本版范围内。
 - `ToolCallStream.Limits` 默认限制每轮 1 MiB、单段工具内容 65,536 个 UTF-16 单元、32 个调用。组件保留有界的正文和终态，回调同步执行。
-- 普通文本可在当前回调交付。标签、裸 JSON、工具名前缀和代码围栏可能等到下一片才能判断。`Set.of()` 表示本轮无可用工具，正文原样保留。
-- 运行 `mvn test` 可复现切分、异常、协议冲突和隐私测试。[设计文档](docs/design.md) 列出了支持的格式、证据来源及未覆盖的情形。
+- 普通文本可在当前回调交付。标签、裸 JSON、工具名前缀和代码围栏可能等到下一片才能判断。`Set.of()` 表示本轮无可用工具。兼容模式原样保留正文，严格模式仍检查已知标签和工具 JSON。两种模式都不会允许未登记的原生调用。
+- GLM 支持限于识别正文中的已知标记。严格模式可能阻断引用工具语法的正常说明，也无法识别所有变体或判断业务承诺是否真实。
+- `mvn test` 默认运行切分、异常、协议冲突、隐私测试和 [255 条社区样本回归](docs/community-tests.md)。单跑社区用例可用 `mvn -Dtest=CommunityCorpusTest test`。样本保存在测试资源目录，不需要模型密钥，也不进入运行 JAR。
 
 ## 可选的 DeepSeek 双轮示例
 

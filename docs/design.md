@@ -2,7 +2,18 @@
 
 核对日期为 2026-12-17。设计对象是 Java SSE 消费模块，协议只覆盖函数工具。以下将官方约定、上游实现、用户报障与本项目对策分别列出。社区报告可以证明有人观察到对应现象，不能确定故障归属或平均发生率。
 
-## 一次请求的生命周期
+## 严格模式的阻断时机
+
+2026-12-19 新增。默认构造器沿用下节的兼容流程。`ToolCallStream.guarded` 复用协议解帧、正文缓冲和终态校验，只改变正文的处理策略。原生工具参数和推理字段不走正文检测。
+
+1. [ContentFilter](../src/main/java/dev/toolcall/compat/ContentFilter.java) 在未决字符处继续扫描。已知强标记一旦成立就停止，不等整段闭合。严格模式也检查代码、示例、空工具集和 JSON 捕获区。GLM 的 `<arg_key>`、`<arg_value>` 及对应结束标签可独立触发阻断。不会尝试为残片补造工具名或参数。
+2. [GuardedJson](../src/main/java/dev/toolcall/compat/GuardedJson.java) 对非空对象和以对象开头的数组使用已有的平衡检查，收齐后递归检查对象键与值。含 `tool_calls`、`tool_call`、`function_call` 或同时含 `name` 和 `arguments` 的对象会阻断。解码后的字符串还要复查已知标记。普通 JSON 保留原文。非完整协议、结构错误和资源超限仍可能先触发 `Failure`。
+3. 三个入口在阻断后均关闭本次解析。已经向外提交的前缀不受影响。需要低延迟时，调用方可以只提前播报已审核的等待语。需要保证整段未经确认的正文都不外发时，使用空回调。
+4. [离线示例](../examples/GuardedFallback.java)在调用方捕获阻断，以独立实例读取一次备用响应。组件没有重试次数、备用列表或模型绑定。需要保留镜像去重或独立复核的应用应继续使用兼容模式。
+
+严格模式有意保守。例如单独的 `<` 留在句尾会被判为残片，工具名出现在函数教学中也可能命中。普通自然语言、任意转义层数和未覆盖的供应商格式不在保证范围内。
+
+## 兼容模式下一次请求的生命周期
 
 ~~~mermaid
 flowchart LR
@@ -91,6 +102,8 @@ lookup({"id":"0007"})
 
 ## 验证入口
 
+- [CommunityCorpusTest](../src/test/java/dev/toolcall/compat/CommunityCorpusTest.java) 对 255 条固定样本分别回放 Chat 和 Responses，检查首次阻断事件、已回调前缀和正常正文。见[数据和判定规则](community-tests.md)。
+- [GuardedTest](../src/test/java/dev/toolcall/compat/GuardedTest.java) 覆盖命中事件时点、同片尾句、跨片及跨内容块标记、GLM 残片、嵌套 JSON、空工具集、流所有权和错误分类。
 - [ContentTest](../src/test/java/dev/toolcall/compat/ContentTest.java) 对 12 种格式逐个位置拆成两片，另做逐 UTF-16 单元切分。还包括普通文本、重叠前缀、文档示例、闭合符字面量和残片。
 - [ProtocolTest](../src/test/java/dev/toolcall/compat/ProtocolTest.java) 覆盖多路调用、终态、SSE 任意字节边界、严格 JSON、资源限制、并发隔离和独立复核。
 - [ResponsesTest](../src/test/java/dev/toolcall/compat/ResponsesTest.java) 覆盖参数 done 缺名、快照改写、拒绝、推理项续传及回填 ID。

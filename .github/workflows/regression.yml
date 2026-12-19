@@ -1,0 +1,44 @@
+name: Tool Call Compat regression
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    # 周一北京时间 09:17。固定语料回归与上游变化检查分开。
+    - cron: '17 1 * * 1'
+
+permissions:
+  contents: read
+
+jobs:
+  regression:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+      - name: 运行兼容模式、严格模式及 CanIToolCall 回归
+        run: mvn --batch-mode --no-transfer-progress verify
+      - name: 确认社区回归没有被跳过
+        run: python3 scripts/check_regression.py
+
+  upstream:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: 只读对比 CanIToolCall 上游，变化时提示人工核对
+        run: |
+          curl --fail --silent --show-error --location --retry 2 --proto '=https' --max-time 60 --max-filesize 33554432 \
+            https://codeload.github.com/redd34/canitoolcall/tar.gz/refs/heads/main -o "$RUNNER_TEMP/upstream.tar.gz"
+          python3 scripts/import_canitoolcall.py --check "$RUNNER_TEMP/upstream.tar.gz"

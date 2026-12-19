@@ -19,6 +19,14 @@
 - 上游判断能否解析出调用，本组件检查正文中是否出现标记。例如 `qwen3-xml/q38-truncated-at-tool-call-open` 只有开头标记，不能还原一次完整调用，仍应在正文出口阻断。
 - DeepSeek V3 和 V3.1 的 29 条旧格式样本包含 `<｜tool▁calls▁begin｜>`。严格模式也单独拦截 `<｜tool▁calls▁end｜>`、`<｜tool▁call▁begin｜>`、`<｜tool▁call▁end｜>` 和 `<｜tool▁sep｜>`。[GuardedTest](../src/test/java/dev/toolcall/compat/GuardedTest.java) 另测这些标记独立出现、任意单切点、空工具集、相似普通文字和兼容模式的原行为。
 
+## 持续回归
+
+[GitHub Actions](../.github/workflows/regression.yml) 在推送、拉取请求、手动运行和每周一北京时间 09:17 的计划任务中执行 `mvn --batch-mode --no-transfer-progress verify`。随后用 [check_regression.py](../scripts/check_regression.py) 核对 Surefire 报告和固定语料。报告缺失、用例缺失、重复、跳过或失败都会使检查失败。可在本地用 `mvn verify && python3 scripts/check_regression.py` 复现。
+
+计划任务和手动运行还会单独对照上游 `main`。下载[上游分支压缩包](https://codeload.github.com/redd34/canitoolcall/tar.gz/refs/heads/main)后，可运行 `python3 scripts/import_canitoolcall.py --check /路径/canitoolcall-main.tar.gz`。此操作只读四个目录中用于回放的字段、来源和许可声明，既不执行上游代码，也不改写测试资源。其他目录、新模型族和不影响回放的字段不在检查范围内。
+
+上游有变化时，核对新增、移除、变更数量与具体样本，检查标记、误报和再分发条件。选定新提交后，再更新导入脚本的提交号、数量和已知标记，按下节步骤导入并审阅差异。上游暂时不可用只影响对照作业，固定语料仍独立回归。
+
 ## 数据来源与维护
 
 [CanIToolCall 固定提交](https://github.com/redd34/canitoolcall/tree/381a644482f1624318177b651e0b2da15aaf7a5f/fixtures)的上述四个目录全部纳入。每条保留原始输出、ID、工具名和完整 provenance，source 指向该提交内的文件和行号。省略分词 ID、完整工具定义等与本回放无关的字段。first_marker 是本项目对第一个应阻断标记的预期，在导入时独立生成，测试时不从待测代码推导。

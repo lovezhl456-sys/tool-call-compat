@@ -153,6 +153,7 @@ final class GuardedTurn {
 - 普通文本可在当前回调交付。标签、裸 JSON、工具名前缀和代码围栏可能等到下一片才能判断。`Set.of()` 表示本轮无可用工具。兼容模式原样保留正文，严格模式仍检查已知标签和工具 JSON。两种模式都不会允许未登记的原生调用。
 - GLM 支持限于识别正文中的已知标记。严格模式可能阻断引用工具语法的正常说明，也无法识别所有变体或判断业务承诺是否真实。
 - `mvn test` 默认运行切分、异常、协议冲突、隐私测试和 [255 条社区样本回归](docs/community-tests.md)。单跑社区用例可用 `mvn -Dtest=CommunityCorpusTest test`。样本保存在测试资源目录，不需要模型密钥，也不进入运行 JAR。
+- [持续回归](.github/workflows/regression.yml)在推送和拉取请求时核对实际执行的样本数。每周一或手动运行时还会只读比对 CanIToolCall 上游，更新方法见[样本维护说明](docs/community-tests.md#持续回归)。
 
 ## 可选的 DeepSeek 双轮示例
 

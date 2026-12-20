@@ -255,7 +255,7 @@ final class DispatchSchema {
             return;
         }
         charge(schema.path("required").size() + schema.path("enum").size());
-        ArgumentChecks.checkLocal(value, schema, true);
+        ValueConstraints.checkLocal(value, schema, true);
         if (schema.has("$ref")) check(value, schemas.get(schema.get("$ref").asText()), depth + 1);
         for (var name : GROUPS) {
             if (!schema.has(name)) continue;
@@ -275,7 +275,7 @@ final class DispatchSchema {
             if (selected != null) check(value, selected, depth + 1);
         }
         if (value.isObject()) {
-            ArgumentChecks.checkSize(value.size(), schema, "minProperties", "maxProperties");
+            ValueConstraints.checkSize(value.size(), schema, "minProperties", "maxProperties");
             for (var entry : value.properties()) {
                 charge(1);
                 String name = entry.getKey();
@@ -333,7 +333,7 @@ final class DispatchSchema {
             if (unique) {
                 charge(i);
                 for (int j = 0; j < i; j++) {
-                    if (ArgumentChecks.equal(value.get(i), value.get(j), true)) throw fail(Code.BAD_ARGUMENTS);
+                    if (ValueConstraints.equal(value.get(i), value.get(j), true)) throw fail(Code.BAD_ARGUMENTS);
                 }
             }
         }

@@ -3,6 +3,7 @@ import argparse
 import json
 from pathlib import Path
 import re
+import subprocess
 from xml.etree import ElementTree
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -34,6 +35,30 @@ def verify(name, suite_name, expected):
     print(f"{name}: {report_count(name, suite_name, expected)}/{expected}")
 
 
+def check_validation_dependencies():
+    """以实际编译结果核对依赖，同时覆盖静态导入和嵌套类。"""
+    result = subprocess.run(
+        ["jdeps", "-verbose:class", "-filter:none", str(ROOT / "target/classes")],
+        text=True, stdout=subprocess.PIPE, check=True,
+    )
+    prohibited = {
+        "DispatchSchema": {"ArgumentChecks"},
+        "ValueConstraints": {"ArgumentChecks", "DispatchSchema"},
+    }
+    graph = {}
+    for line in result.stdout.splitlines():
+        match = re.match(r"\s*dev\.toolcall\.compat\.(\w+)[^ ]* +-> +dev\.toolcall\.compat\.(\w+)", line)
+        if match:
+            graph.setdefault(match[1], set()).add(match[2])
+    for source, forbidden in prohibited.items():
+        if source not in graph:
+            raise SystemExit(f"缺少 {source} 编译依赖，请先执行 mvn verify")
+        unexpected = graph[source] & forbidden
+        if unexpected:
+            raise SystemExit(f"{source} 反向依赖 {sorted(unexpected)}")
+    print("基础校验、派发校验和共享约束的依赖方向正常")
+
+
 def all_suites():
     source = ROOT / "src/test/java/dev/toolcall/compat"
     tests = {file.stem for file in source.glob("*Test.java")}
@@ -63,3 +88,4 @@ if __name__ == "__main__":
     verify("Bellwether", "BellwetherTest", 106)
     if options.all:
         all_suites()
+        check_validation_dependencies()

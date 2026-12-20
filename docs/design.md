@@ -121,6 +121,8 @@ lookup({"id":"0007"})
 
 ## 派发前校验的边界
 
+`ArgumentChecks` 保留三个公开入口，基础模式负责自己的递归。增强模式委托 `DispatchSchema` 解析引用、分支和复杂容器。二者共用包内的 [ValueConstraints](../src/main/java/dev/toolcall/compat/ValueConstraints.java) 检查当前值，保持原先两种模式对嵌套数值相等性的处理。共享约束不能反向调用任一入口，增强模式也不能依赖基础入口。执行 `mvn verify` 后运行 `python3 scripts/check_regression.py --all`，用 JDK 的 `jdeps` 核对编译后的依赖。
+
 2026-12-20 更新。默认 `ArgumentChecks.validate` 继续处理常用结构约束。需要在本地排除未知约束时，使用 [DispatchSchema](../src/main/java/dev/toolcall/compat/DispatchSchema.java) 支持的两个增强入口。它们只对一份可信的工具定义工作，不下载外部文档，也不执行工具。
 
 | 约束 | 增强入口的处理 |

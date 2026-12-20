@@ -132,6 +132,7 @@ final class ContentFilter {
     private int fenceLength;
     private char fenceChar;
     private boolean lineFence;
+    private boolean fencedExamples;
 
     ContentFilter(ToolCallStream stream, Consumer<String> sink, boolean guarded) {
         this.stream = stream;
@@ -146,9 +147,21 @@ final class ContentFilter {
         }
     }
 
+    void allowFencedExamples() {
+        if (!guarded) throw new IllegalStateException("Guarded mode only");
+        fencedExamples = true;
+    }
+
+    void commitExamples(Result result) {
+        if (!fencedExamples) return;
+        if (result.kind() != Kind.TEXT) throw fail(Code.CONFLICT);
+        if (!result.text().isEmpty()) sink.accept(result.text());
+    }
+
     void accept(String text) {
         raw.append(text);
-        scan(false);
+        // 技术讲解必须等到整轮结束，确认围栏已闭合、尾部无调用且没有混合的原生调用。
+        if (!fencedExamples) scan(false);
     }
 
     String finish() {
@@ -192,6 +205,13 @@ final class ContentFilter {
 
     private Step scanText(boolean eof) {
         char c = raw.charAt(cursor);
+        if (fencedExamples && (c == '`' || c == '~')) {
+            int next = FencedExamples.end(raw, cursor, atLineStart(), stream.limits.maxFragmentChars(), this::checkJsonText);
+            if (next > cursor) {
+                cursor = next;
+                return Step.ADVANCED;
+            }
+        }
         if (!guarded) {
             if (c == '`' || c == '~') return scanCodeDelimiter(c, eof);
             if (fenceLength > 0) return advance();
@@ -362,6 +382,7 @@ final class ContentFilter {
     private void flushText() {
         clean.append(raw, pendingStart, cursor);
         pendingStart = cursor;
+        if (fencedExamples) return;
         int end = clean.length();
         // 代理项可能跨 JSON 增量。等待低代理项出现后再发出完整字符。
         if (end > emitted && Character.isHighSurrogate(clean.charAt(end - 1))) end--;

@@ -86,7 +86,7 @@ class ResponsesTest {
     @Test
     void reasoningIsOpaqueAndNeverEmitted() {
         var stream = stream();
-        String text = "好。" + ContentTest.CALL;
+        String text = "好。" + StreamFixtures.CALL;
         stream.acceptData(event("output_text.delta", 1).put("content_index", 0).put("delta", text).toString());
         assertEquals(List.of("好。"), shown);
 
@@ -120,7 +120,7 @@ class ResponsesTest {
     @Test
     void markupAcrossPartsKeepsOnlyTheMatchingTextAndAnnotations() {
         String first = "前<tool_";
-        String second = ContentTest.CALL.substring("<tool_".length()) + "后";
+        String second = StreamFixtures.CALL.substring("<tool_".length()) + "后";
         var snapshot = message(first, second, "。");
         for (var block : snapshot.path("content")) {
             ((ObjectNode) block).putArray("annotations").add("demo");

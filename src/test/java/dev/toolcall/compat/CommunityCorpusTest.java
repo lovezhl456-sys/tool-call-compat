@@ -51,6 +51,26 @@ class CommunityCorpusTest {
         for (Protocol protocol : Protocol.values()) {
             replay(fixture, protocol, false);
             replay(fixture, protocol, true);
+            checkExamples(fixture, protocol);
+        }
+    }
+
+    private static void checkExamples(Fixture row, Protocol protocol) {
+        var visible = new StringBuilder();
+        var stream = guarded(protocol, row.tools, visible::append).allowFencedExamples();
+        if (protocol == Protocol.CHAT) stream.acceptData(StreamFixtures.delta(row.text));
+        assertTrue(visible.isEmpty());
+        if (row.marker != null) {
+            var error = assertThrows(BlockedText.class, () -> {
+                if (protocol == Protocol.CHAT) StreamFixtures.end(stream);
+                else StreamFixtures.completeResponse(stream, row.text);
+            });
+            assertEquals(BlockReason.TOOL_MARKUP, error.reason());
+            assertTrue(visible.isEmpty());
+        } else {
+            var result = protocol == Protocol.CHAT ? StreamFixtures.end(stream) : StreamFixtures.completeResponse(stream, row.text);
+            assertEquals(Kind.TEXT, result.kind());
+            assertEquals(row.text, visible.toString());
         }
     }
 
@@ -63,7 +83,7 @@ class CommunityCorpusTest {
         for (int i = 0; i < row.text.length();) {
             int end = split ? row.text.offsetByCodePoints(i, 1) : row.text.length();
             String piece = row.text.substring(i, end);
-            String event = protocol == Protocol.CHAT ? ContentTest.delta(piece)
+            String event = protocol == Protocol.CHAT ? StreamFixtures.delta(piece)
                     : Json.obj().put("type", "response.output_text.delta").put("output_index", 0)
                             .put("content_index", 0).put("delta", piece).toString();
             if (stop >= 0 && end >= stop) {
@@ -79,18 +99,9 @@ class CommunityCorpusTest {
             i = end;
         }
         assertNull(row.marker, mode);
-        var result = protocol == Protocol.CHAT ? ContentTest.end(stream) : completeResponse(stream, row.text);
+        var result = protocol == Protocol.CHAT ? StreamFixtures.end(stream) : StreamFixtures.completeResponse(stream, row.text);
         assertEquals(Kind.TEXT, result.kind(), mode);
         assertEquals(row.text, result.text(), mode);
         assertEquals(row.text, visible.toString(), mode);
-    }
-
-    static Result completeResponse(ToolCallStream stream, String text) {
-        var event = Json.obj().put("type", "response.completed");
-        event.putObject("response").put("status", "completed").putArray("output")
-                .addObject().put("type", "message").put("role", "assistant")
-                .putArray("content").addObject().put("type", "output_text").put("text", text);
-        stream.acceptData(event.toString());
-        return stream.finish();
     }
 }

@@ -26,8 +26,8 @@ jobs:
           cache: maven
       - name: 运行兼容模式、严格模式与两个社区语料集的回归
         run: mvn --batch-mode --no-transfer-progress verify
-      - name: 确认社区回归没有被跳过
-        run: python3 scripts/check_regression.py
+      - name: 确认社区样本、派发校验与严格模式回归均已执行
+        run: python3 scripts/check_regression.py --all
 
   upstream:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'

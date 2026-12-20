@@ -10,8 +10,8 @@ import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Set;
 
-import static dev.toolcall.compat.ContentTest.delta;
-import static dev.toolcall.compat.ContentTest.end;
+import static dev.toolcall.compat.StreamFixtures.delta;
+import static dev.toolcall.compat.StreamFixtures.end;
 import static dev.toolcall.compat.ToolCallStream.*;
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -88,7 +88,7 @@ class GuardedTest {
             String raw = "<tool_call_begin><tool_call_id>demo</tool_call_id>" + end;
             assertBlocked(units(raw), "", BlockReason.TOOL_MARKUP);
             assertBlocked(List.of(BEFORE + raw + AFTER), BEFORE, BlockReason.TOOL_MARKUP);
-            assertEquals(raw, ContentTest.pieces(raw).text());
+            assertEquals(raw, StreamFixtures.pieces(raw).text());
         }
     }
 
@@ -121,7 +121,7 @@ class GuardedTest {
         assertEquals(BlockReason.TOOL_MARKUP, assertThrows(BlockedText.class,
                 () -> stream.acceptData(delta(">"))).reason());
 
-        var compatible = ContentTest.pieces(input);
+        var compatible = StreamFixtures.pieces(input);
         assertEquals(Kind.TEXT, compatible.kind());
         assertEquals(input, compatible.text());
     }
@@ -152,7 +152,7 @@ class GuardedTest {
     @ParameterizedTest
     @ValueSource(strings = {"`", "```xml\n", "~~~\n", "<example>", "<example type='xml'>"})
     void quotedExamplesAreStillChecked(String container) {
-        assertBlocked(units(container + ContentTest.CALL), container, BlockReason.TOOL_MARKUP);
+        assertBlocked(units(container + StreamFixtures.CALL), container, BlockReason.TOOL_MARKUP);
     }
 
     @Test

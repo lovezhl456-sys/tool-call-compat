@@ -159,6 +159,17 @@ public final class ToolCallStream {
         return this;
     }
 
+    /**
+     * 仅供宿主明确授权的纯文字技术讲解使用。只识别完整行围栏内的示例，
+     * 保留围栏外的严格检查，终态验证通过后才一次性交付原文。此选项禁止本轮原生调用。
+     * 请勿根据模型返回的内容自行开启，也不适合播报或处理业务写入。
+     */
+    public ToolCallStream allowFencedExamples() {
+        checkEmpty();
+        filter.allowFencedExamples();
+        return this;
+    }
+
     private ChatFrames chatBeforeInput() {
         checkEmpty();
         if (!(frames instanceof ChatFrames chat)) throw new IllegalStateException("Chat only");
@@ -255,7 +266,9 @@ public final class ToolCallStream {
         frames.normalize(response, calls, streamed);
         List<Candidate> candidates = filter.candidates();
         Kind kind = classify(calls, candidates);
-        return new Result(kind, filter.text(), calls, candidates, notices, response.toString());
+        var result = new Result(kind, filter.text(), calls, candidates, notices, response.toString());
+        filter.commitExamples(result);
+        return result;
     }
 
     private Kind classify(List<Call> calls, List<Candidate> candidates) {

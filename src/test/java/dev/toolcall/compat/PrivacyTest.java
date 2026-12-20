@@ -28,7 +28,7 @@ class PrivacyTest {
 
     @Test
     void parserFailureOmitsInputAndNestedException() {
-        var stream = ContentTest.chat(new ArrayList<>());
+        var stream = StreamFixtures.chat(new ArrayList<>());
         var error = assertThrows(Failure.class, () -> stream.acceptData("{\"" + MARKER + "\":broken}"));
         assertPrivateFailure(Code.PROTOCOL, error);
         assertThrows(IllegalStateException.class, stream::finish);
@@ -36,7 +36,7 @@ class PrivacyTest {
 
     @Test
     void upstreamErrorIsNotCopiedIntoStackTrace() {
-        var stream = ContentTest.chat(new ArrayList<>());
+        var stream = StreamFixtures.chat(new ArrayList<>());
         String body = "{\"error\":{\"message\":\"" + MARKER + "\"}}";
         assertPrivateFailure(Code.UPSTREAM, assertThrows(Failure.class, () -> stream.readJson(body)));
     }
@@ -54,13 +54,13 @@ class PrivacyTest {
     @Test
     void chatKeepsReasoningForContinuationOnly() {
         var visible = new ArrayList<String>();
-        var stream = ContentTest.chat(visible);
+        var stream = StreamFixtures.chat(visible);
         var event = Json.obj();
         event.putArray("choices").addObject().putObject("delta")
                 .put("reasoning_content", MARKER)
                 .put("content", "已完成");
         stream.acceptData(event.toString());
-        var result = ContentTest.end(stream);
+        var result = StreamFixtures.end(stream);
 
         assertEquals(List.of("已完成"), visible);
         assertEquals("已完成", result.text());
@@ -71,11 +71,11 @@ class PrivacyTest {
     @Test
     void markupArgumentsStayInTheReviewCandidate() {
         var visible = new ArrayList<String>();
-        var stream = ContentTest.chat(visible);
-        stream.acceptData(ContentTest.delta("前<tool_"));
-        stream.acceptData(ContentTest.delta("call><function=lookup><parameter=id>" + MARKER));
-        stream.acceptData(ContentTest.delta("</parameter></function></tool_call>后"));
-        var result = ContentTest.end(stream);
+        var stream = StreamFixtures.chat(visible);
+        stream.acceptData(StreamFixtures.delta("前<tool_"));
+        stream.acceptData(StreamFixtures.delta("call><function=lookup><parameter=id>" + MARKER));
+        stream.acceptData(StreamFixtures.delta("</parameter></function></tool_call>后"));
+        var result = StreamFixtures.end(stream);
 
         assertEquals(List.of("前", "后"), visible);
         assertEquals(Kind.REVIEW, result.kind());

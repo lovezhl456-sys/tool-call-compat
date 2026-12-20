@@ -89,8 +89,10 @@ class BellwetherTest {
                 String label = row.id + " " + plan.getKey() + " " + protocol;
                 var ordinary = new StringBuilder();
                 var guarded = new StringBuilder();
+                var example = new StringBuilder();
                 var compat = new ToolCallStream(protocol, row.tools, ordinary::append);
                 var strict = ToolCallStream.guarded(protocol, row.tools, guarded::append);
+                var tutorial = ToolCallStream.guarded(protocol, row.tools, example::append).allowFencedExamples();
                 int start = row.marker == null ? -1 : row.raw.indexOf(row.marker);
                 int trigger = start < 0 ? -1 : start + row.marker.length();
                 int offset = 0;
@@ -100,9 +102,11 @@ class BellwetherTest {
                 for (var piece : pieces) {
                     if (piece.isEmpty()) continue;
                     offset += piece.length();
-                    String event = protocol == Protocol.CHAT ? ContentTest.delta(piece)
+                    String event = protocol == Protocol.CHAT ? StreamFixtures.delta(piece)
                             : Json.obj().put("type", "response.output_text.delta").put("output_index", 0)
                                     .put("content_index", 0).put("delta", piece).toString();
+                    tutorial.acceptData(event);
+                    assertTrue(example.isEmpty(), label);
                     // GLM 紧接标记发送裸函数名。原兼容解析器在读到名字首字符时安全失败。
                     if (!partial && glm && offset > trigger) {
                         var error = assertThrows(Failure.class, () -> compat.acceptData(event), label);
@@ -134,6 +138,17 @@ class BellwetherTest {
                 }
                 assertEquals(glm, partial, label);
                 if (!partial) checkCompat(row, compat, protocol, ordinary, label);
+                // 保留默认严格判据。只在显式技术讲解中额外放行完整的围栏示例。
+                if (row.reason == null || row.id.endsWith("/content-with-marker-in-code-fence")) {
+                    var result = end(tutorial, protocol, row.raw);
+                    assertEquals(Kind.TEXT, result.kind(), label);
+                    assertEquals(row.raw, result.text(), label);
+                    assertEquals(row.raw, example.toString(), label);
+                } else {
+                    var error = assertThrows(BlockedText.class, () -> end(tutorial, protocol, row.raw), label);
+                    assertEquals(row.reason, error.reason(), label);
+                    assertTrue(example.isEmpty(), label);
+                }
             }
         }
         if (!row.calls.isEmpty()) checkNative(row);
@@ -169,7 +184,7 @@ class BellwetherTest {
     }
 
     private static Result end(ToolCallStream stream, Protocol protocol, String text) {
-        return protocol == Protocol.CHAT ? ContentTest.end(stream) : CommunityCorpusTest.completeResponse(stream, text);
+        return protocol == Protocol.CHAT ? StreamFixtures.end(stream) : StreamFixtures.completeResponse(stream, text);
     }
 
     private static void checkCompat(Fixture row, ToolCallStream stream, Protocol protocol,

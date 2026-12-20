@@ -25,11 +25,11 @@ final class GuardedJson implements Capture {
 
     @Override
     public List<Candidate> found() {
-        check(Json.parse(data.toString(), Code.BAD_ARGUMENTS));
+        check(Json.parse(data.toString(), Code.BAD_ARGUMENTS), checkText);
         return List.of();
     }
 
-    private void check(JsonNode value) {
+    static void check(JsonNode value, Consumer<String> checkText) {
         if (value.isObject()) {
             if (value.has("tool_calls") || value.has("tool_call") || value.has("function_call")
                     || (value.has("name") && value.has("arguments"))) {
@@ -37,10 +37,10 @@ final class GuardedJson implements Capture {
             }
             for (var field : value.properties()) {
                 checkText.accept(field.getKey());
-                check(field.getValue());
+                check(field.getValue(), checkText);
             }
         } else if (value.isArray()) {
-            value.forEach(this::check);
+            value.forEach(item -> check(item, checkText));
         } else if (value.isTextual()) {
             // JSON 解码后才能识别用 Unicode 转义拼成的标记。
             checkText.accept(value.textValue());

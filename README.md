@@ -2,7 +2,7 @@
 
 给 **JDK 21** 的 SSE 客户端加一层工具调用解析。支持 Qwen 百炼兼容接口、DeepSeek、OpenAI Chat Completions 和 OpenAI Responses 的函数工具。库只消费响应，网络请求、密钥、授权和工具执行都由宿主负责。
 
-**0.3.0 在严格模式中补充 Kimi、MiniMax 等工具标记，增加可选的 Chat 推理分离和派发前参数检查。** 原构造器继续使用兼容模式。需要中止异常正文时，改用 `ToolCallStream.guarded(...)`。备用模型由调用方选择，组件不会发起请求或自动重试。
+**0.4.0 可按可信来源核对参数和整批对象，增加条件校验和纯文字讲解选项。** 原构造器继续使用兼容模式。需要中止异常正文时，改用 `ToolCallStream.guarded(...)`。备用模型由调用方选择，组件不会发起请求或自动重试。
 
 同一份 [Qwen 合成输入](examples/qwen.sse) 在两种模式下的表现如下。
 
@@ -26,7 +26,7 @@ git clone https://github.com/lovezhl456-sys/tool-call-compat.git
 cd tool-call-compat
 mvn clean install
 mvn org.apache.maven.plugins:maven-dependency-plugin:3.11.0:build-classpath -Dmdep.outputFile=target/classpath.txt -DincludeScope=runtime
-CP="target/tool-call-compat-0.3.0.jar:$(cat target/classpath.txt)"
+CP="target/tool-call-compat-0.4.0.jar:$(cat target/classpath.txt)"
 java --class-path "$CP" examples/ReadStream.java chat < examples/chat.sse
 java --class-path "$CP" examples/ReadStream.java chat --show-text < examples/qwen.sse
 java --class-path "$CP" examples/ReadStream.java chat < examples/deepseek.sse
@@ -50,7 +50,7 @@ java --class-path "$CP" examples/GuardedFallback.java examples/qwen.sse examples
 <dependency>
   <groupId>dev.toolcall</groupId>
   <artifactId>tool-call-compat</artifactId>
-  <version>0.3.0</version>
+  <version>0.4.0</version>
 </dependency>
 ~~~
 
@@ -134,6 +134,10 @@ final class GuardedTurn {
 2. 检查用户意图、业务操作是否已派发和时间预算。状态未知先查证。允许切换时，用已确认的上下文和新的解析实例请求备用模型。避免把异常正文加入历史。
 3. 严格模式会在看到完整镜像前中止，因此没有候选供 `matches` 复核。备用模型的原生调用仍须独立检查。若需要对照两次请求，使用兼容模式和下方的独立复核流程。
 
+### 纯文字讲解中的代码示例
+
+仅在宿主事先选择了技术讲解、没有业务工具且无需语音播报时，使用 `ToolCallStream.guarded(protocol, Set.of(), sink).allowFencedExamples()`。在“示例：”这样的独立说明行后，用完整的 Markdown 围栏包住一个 `{"name":"lookup","arguments":{"id":"sample"}}` 对象。示例保留在正文里。围栏以外的工具指令、未闭合的示例以及混入的原生调用仍会中止本轮。通过终态检查后才一次性交付文本，放弃逐段展示。不要因为收到模型自行生成的围栏就开启该选项。
+
 ### 根据终态处理
 
 | `result.kind()` | 可读取的内容 | 调用方的处理 |
@@ -161,7 +165,25 @@ final class GuardedTurn {
 
 选择增强检查时，在请求前对每个已授权工具执行 `ArgumentChecks.checkDispatchSchema(schemaNode)`。模型返回后，按调用名称查找相应的**已登记** Schema，对整批原生调用逐一执行 `ArgumentChecks.validateForDispatch(call.arguments(), schemaNode)`，全部通过后再派发。
 
-增强入口支持文档内指针、组合分支、否定、简单正则、按属性名匹配、数组前缀和唯一性等约束。只接收明确支持的子集。外部引用、未知约束和不支持的正则返回 `UNSUPPORTED_SCHEMA`，校验超出预算返回 `LIMIT`，参数不匹配返回 `BAD_ARGUMENTS`。此时不要自动降级到基础检查。详细范围和限制见[设计说明](docs/design.md#派发前校验的边界)。
+增强入口支持文档内指针、组合分支、否定、简单正则、按属性名匹配、数组前缀和唯一性等约束。0.4.0 增加十进制 `multipleOf`、`if/then/else`、字段依赖、`propertyNames`、`contains` 及匹配数量限制。只接收明确支持的子集。外部引用、未知约束和不支持的正则返回 `UNSUPPORTED_SCHEMA`，校验超出预算返回 `LIMIT`，参数不匹配返回 `BAD_ARGUMENTS`。此时不要自动降级到基础检查。详细范围和限制见[设计说明](docs/design.md#派发前校验的边界)。
+
+### 核对来源与批量对象
+
+[DispatchChecks](src/main/java/dev/toolcall/compat/DispatchChecks.java) 只比较调用方提供的值。先从本轮经过核实的订单、工单或人工确认记录取值，避免使用同一个模型新生成的内容自证。下面的 `expected` 是参数路径到期望标量的映射，`orderIds` 是本批必须覆盖的不同订单编号数组。
+
+~~~java
+// 请求前，先排除空白、缺值、重复编号等无效依据。
+DispatchChecks.checkSources(expected);
+DispatchChecks.checkObjectIds(orderIds);
+// 收到原生工具调用后，先核对工具授权和各自的 Schema，再做以下检查。
+for (JsonNode args : validatedArguments) {
+    DispatchChecks.checkArguments(args, expected);
+}
+DispatchChecks.checkObjects(validatedArguments, "/order/id", orderIds);
+// 全部通过之后，宿主才能开始业务派发。
+~~~
+
+例如 `expected` 可将 `/amountCents` 绑定到订单已确认的金额（整数分）。单次最多 64 个来源字段，JSON Pointer 最长 256 个 UTF-16 单元。比较文本、布尔值和数字，拒绝自动改型。编号只接受非空文本或整数，最多 128 个，不限顺序，必须逐一对应。调用上限还受宿主和当前流限制。来源与参数都应保留原始精度，拿到已舍入的值后无法恢复丢失的位数。参见[正反例](src/test/java/dev/toolcall/compat/DispatchChecksTest.java)。
 
 组件不负责强制工具选择、跨轮调用总量、业务状态或备用模型。宿主应在整批校验前核对调用要求，在派发后按调用编号回填结果。工具执行失败或状态未知时，先核实外部状态再决定是否重试。需要保证复述正确时，将最终答复与可信回执字段直接比对。
 
@@ -172,7 +194,7 @@ final class GuardedTurn {
 - 普通文本可在当前回调交付。标签、裸 JSON、工具名前缀和代码围栏可能等到下一片才能判断。`Set.of()` 表示本轮无可用工具。兼容模式原样保留正文，严格模式仍检查已知标签和工具 JSON。两种模式都不会允许未登记的原生调用。
 - GLM 支持限于识别正文中的已知标记。严格模式可能阻断引用工具语法的正常说明，也无法识别所有变体或判断业务承诺是否真实。
 - `mvn test` 默认运行切分、异常、协议冲突、隐私测试和 [CanIToolCall 255 条与 Bellwether 106 条回归](docs/community-tests.md)。单跑社区用例可用 `mvn -Dtest=CommunityCorpusTest,BellwetherTest test`。样本保存在测试资源目录，不需要模型密钥，也不进入运行 JAR。
-- [持续回归](.github/workflows/regression.yml)在推送和拉取请求时核对实际执行的样本数。每周一或手动运行时还会只读比对两个上游的选定文件，更新方法见[样本维护说明](docs/community-tests.md#持续回归)。
+- [持续回归](.github/workflows/regression.yml)执行 `mvn verify` 和 `python3 scripts/check_regression.py --all`，核对所有测试套件及两组语料的实际执行情况。用例之间不互相导入，共用的事件与终态消息放在测试包内的 [StreamFixtures](src/test/java/dev/toolcall/compat/StreamFixtures.java)。每周一或手动运行时还会只读比对两个上游的选定文件，更新方法见[样本维护说明](docs/community-tests.md#持续回归)。
 
 ## 可选的 DeepSeek 双轮示例
 

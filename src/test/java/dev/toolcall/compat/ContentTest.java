@@ -8,41 +8,16 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 
+import static dev.toolcall.compat.StreamFixtures.*;
 import static dev.toolcall.compat.ToolCallStream.*;
 import static org.junit.jupiter.api.Assertions.*;
 
 class ContentTest {
-    static final String CALL = "<tool_call>{\"name\":\"lookup\",\"arguments\":{\"x\":\"甲\"}}</tool_call>";
     private static final String XML = "<function=lookup><parameter=x>甲</parameter></function>";
     private static final String INVOKE = "<invoke name='lookup'><parameter name='x'>甲</parameter></invoke>";
     private static final String DSML = "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"lookup\">"
             + "<｜DSML｜ parameter name=\"x\" string=\"true\">甲</｜DSML｜ parameter>"
             + "</｜DSML｜ invoke>\n</｜DSML｜ calls>";
-
-    static ToolCallStream chat(List<String> chunks) {
-        return new ToolCallStream(Protocol.CHAT, Set.of("lookup", "echo"), chunks::add);
-    }
-
-    static String delta(String text) {
-        var frame = Json.obj();
-        frame.putArray("choices").addObject().putObject("delta").put("content", text);
-        return frame.toString();
-    }
-
-    static Result end(ToolCallStream stream) {
-        stream.acceptData("{\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}");
-        stream.acceptData("[DONE]");
-        return stream.finish();
-    }
-
-    static Result pieces(String... parts) {
-        var chunks = new ArrayList<String>();
-        var stream = chat(chunks);
-        for (String part : parts) stream.acceptData(delta(part));
-        var result = end(stream);
-        assertEquals(result.text(), String.join("", chunks));
-        return result;
-    }
 
     private static String[] codeUnits(String text) {
         // 故意拆开代理对，确保回调能重新拼好非 BMP 字符。

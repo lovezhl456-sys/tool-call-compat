@@ -1,6 +1,9 @@
 package dev.toolcall.compat;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.TextNode;
+
+import java.math.BigDecimal;
 import java.util.*;
 import java.util.regex.Pattern;
 
@@ -62,12 +65,16 @@ final class DispatchSchema {
         for (String group : GROUPS) {
             for (var branch : schema.path(group)) checkCycles(branch, path, done, depth + 1);
         }
-        if (schema.has("not")) checkCycles(schema.get("not"), path, done, depth + 1);
+        for (String key : List.of("not", "if", "then", "else")) {
+            if (schema.has(key)) checkCycles(schema.get(key), path, done, depth + 1);
+        }
+        for (var dependent : schema.path("dependentSchemas")) checkCycles(dependent, path, done, depth + 1);
         done.add(schema);
     }
 
-    private static void strings(JsonNode array, boolean type) {
+    private void strings(JsonNode array, boolean type) {
         require(array.isArray() && (!type || !array.isEmpty()));
+        charge(array.size());
         Set<String> seen = new HashSet<>();
         for (var name : array) {
             require(name.isTextual() && seen.add(name.textValue()) && (!type || TYPES.contains(name.textValue())));
@@ -100,18 +107,26 @@ final class DispatchSchema {
                     else strings(val, true);
                 }
                 case "required" -> strings(val, false);
+                case "dependentRequired" -> {
+                    require(val.isObject());
+                    charge(val.size());
+                    for (var names : val) strings(names, false);
+                }
                 case "const" -> { /* 任意 JSON 值 */ }
                 case "enum" -> require(val.isArray() && !val.isEmpty());
-                case "minLength", "maxLength", "minItems", "maxItems", "minProperties", "maxProperties" ->
+                case "minLength", "maxLength", "minItems", "maxItems", "minContains", "maxContains",
+                     "minProperties", "maxProperties" ->
                         require(val.isIntegralNumber() && val.canConvertToLong() && val.longValue() >= 0);
-                case "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum" ->
-                        require(val.isNumber() && (!(val.isDouble() || val.isFloat()) || Double.isFinite(val.doubleValue())));
+                case "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf" -> {
+                    require(val.isNumber() && (!(val.isDouble() || val.isFloat()) || Double.isFinite(val.doubleValue())));
+                    if (key.equals("multipleOf")) require(val.decimalValue().signum() > 0 && boundedDecimal(val.decimalValue()));
+                }
                 case "uniqueItems" -> require(val.isBoolean());
                 case "pattern" -> {
                     require(val.isTextual());
                     patterns.computeIfAbsent(val.textValue(), DispatchSchema::simplePattern);
                 }
-                case "properties", "patternProperties", "$defs", "definitions" -> {
+                case "properties", "patternProperties", "dependentSchemas", "$defs", "definitions" -> {
                     require(val.isObject());
                     for (var entry : val.properties()) {
                         if (key.equals("patternProperties")) {
@@ -121,7 +136,8 @@ final class DispatchSchema {
                         inspect(entry.getValue(), path + "/" + key + "/" + part, depth + 1);
                     }
                 }
-                case "additionalProperties", "items", "not" -> inspect(val, path + "/" + key, depth + 1);
+                case "additionalProperties", "items", "contains", "propertyNames", "not", "if", "then", "else" ->
+                        inspect(val, path + "/" + key, depth + 1);
                 case "anyOf", "allOf", "oneOf", "prefixItems" -> {
                     require(val.isArray() && !val.isEmpty());
                     for (int i = 0; i < val.size(); i++) inspect(val.get(i), path + "/" + key + "/" + i, depth + 1);
@@ -139,9 +155,20 @@ final class DispatchSchema {
     private static final String SEQUENCE = "(?:" + ATOM + ")++";
     private static final Pattern SIMPLE = Pattern.compile("(?:"
             + ATOM + "|\\((?:\\?:)?" + SEQUENCE + "(?:\\|" + SEQUENCE + ")*+\\)\\??)++");
+    private static final Pattern LITERAL = Pattern.compile("[a-zA-Z0-9_:@/ -]{1,32}");
 
     private static Pattern simplePattern(String pattern) {
         require(!pattern.isEmpty() && pattern.length() <= 128);
+        // 此处只查询是否存在匹配，无需返回命中位置。两段都是非空短字面串时，
+        // (?<=前缀)后缀 等价于查找相邻的两段；任何一侧携带正则元字符均拒绝。
+        if (pattern.startsWith("(?<=")) {
+            int end = pattern.indexOf(')', 4);
+            require(end >= 0);
+            String prefix = pattern.substring(4, end);
+            String suffix = pattern.substring(end + 1);
+            require(LITERAL.matcher(prefix).matches() && LITERAL.matcher(suffix).matches());
+            return Pattern.compile(prefix + suffix, Pattern.LITERAL);
+        }
         // 空串上的多重可选分支可能不读取字符，另行限制分支数量。
         require(pattern.chars().filter(c -> "?*+|".indexOf(c) >= 0).count() <= 8);
         int start = pattern.startsWith("^") ? 1 : 0;
@@ -201,6 +228,8 @@ final class DispatchSchema {
             }
             if (s.has("items") && min > prefix.size()
                     && !canTerminate(s.get("items"), path, depth + 1)) return false;
+            if (s.has("contains") && s.path("minContains").asLong(1) > 0
+                    && !canTerminate(s.get("contains"), path, depth + 1)) return false;
         }
         for (var child : s.path("allOf")) if (!canTerminate(child, path, depth + 1)) return false;
         for (String name : List.of("anyOf", "oneOf")) {
@@ -240,16 +269,28 @@ final class DispatchSchema {
             if (count == 0 || name.equals("oneOf") && count != 1) throw fail(Code.BAD_ARGUMENTS);
         }
         if (schema.has("not") && matches(value, schema.get("not"), depth + 1)) throw fail(Code.BAD_ARGUMENTS);
+        // 条件只影响同一层的分支。预算耗尽不能当作条件不匹配而进入 else。
+        if (schema.has("if") && (schema.has("then") || schema.has("else"))) {
+            var selected = schema.get(matches(value, schema.get("if"), depth + 1) ? "then" : "else");
+            if (selected != null) check(value, selected, depth + 1);
+        }
         if (value.isObject()) {
             ArgumentChecks.checkSize(value.size(), schema, "minProperties", "maxProperties");
             for (var entry : value.properties()) {
                 charge(1);
-                JsonNode child = schema.path("properties").get(entry.getKey());
+                String name = entry.getKey();
+                if (schema.has("propertyNames")) check(TextNode.valueOf(name), schema.get("propertyNames"), depth + 1);
+                var required = schema.path("dependentRequired").path(name);
+                charge(required.size());
+                for (var field : required) if (!value.has(field.textValue())) throw fail(Code.BAD_ARGUMENTS);
+                JsonNode dependent = schema.path("dependentSchemas").get(name);
+                if (dependent != null) check(value, dependent, depth + 1);
+                JsonNode child = schema.path("properties").get(name);
                 boolean matched = child != null;
                 if (child != null) check(entry.getValue(), child, depth + 1);
                 for (var rule : schema.path("patternProperties").properties()) {
                     charge(1);
-                    if (!contains(rule.getKey(), entry.getKey())) continue;
+                    if (!contains(rule.getKey(), name)) continue;
                     matched = true;
                     check(entry.getValue(), rule.getValue(), depth + 1);
                 }
@@ -261,19 +302,34 @@ final class DispatchSchema {
         } else if (value.isTextual() && schema.has("pattern")) {
             if (!contains(schema.get("pattern").asText(), value.textValue())) throw fail(Code.BAD_ARGUMENTS);
         } else if (value.isNumber()) {
+            if (schema.has("multipleOf")) checkMultiple(value.decimalValue(), schema.get("multipleOf").decimalValue());
             if (schema.has("exclusiveMinimum") && value.decimalValue().compareTo(schema.get("exclusiveMinimum").decimalValue()) <= 0
                     || schema.has("exclusiveMaximum") && value.decimalValue().compareTo(schema.get("exclusiveMaximum").decimalValue()) >= 0)
                 throw fail(Code.BAD_ARGUMENTS);
         }
     }
 
+    // 很短的指数写法也能让求余运算分配巨大的整数。先限制精度和小数位，再按对齐后的位数扣减预算。
+    private static boolean boundedDecimal(BigDecimal number) {
+        return number.precision() <= 512 && Math.abs((long) number.scale()) <= 4096;
+    }
+
+    private void checkMultiple(BigDecimal number, BigDecimal step) {
+        if (!boundedDecimal(number)) throw fail(Code.LIMIT);
+        charge(number.precision() + step.precision() + Math.abs(number.scale() - step.scale()));
+        if (number.remainder(step).signum() != 0) throw fail(Code.BAD_ARGUMENTS);
+    }
+
     private void checkItems(JsonNode value, JsonNode schema, int depth) {
         boolean unique = schema.path("uniqueItems").asBoolean(false);
+        JsonNode contains = schema.get("contains");
+        int count = 0;
         for (int i = 0; i < value.size(); i++) {
             charge(1);
             JsonNode child = schema.path("prefixItems").get(i);
             if (child == null) child = schema.get("items");
             if (child != null) check(value.get(i), child, depth + 1);
+            if (contains != null && matches(value.get(i), contains, depth + 1)) count++;
             if (unique) {
                 charge(i);
                 for (int j = 0; j < i; j++) {
@@ -281,5 +337,7 @@ final class DispatchSchema {
                 }
             }
         }
+        if (contains != null && (count < schema.path("minContains").asLong(1)
+                || count > schema.path("maxContains").asLong(Long.MAX_VALUE))) throw fail(Code.BAD_ARGUMENTS);
     }
 }

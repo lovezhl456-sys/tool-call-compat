@@ -5,8 +5,8 @@ import org.junit.jupiter.api.Test;
 
 import java.util.Set;
 
-import static dev.toolcall.compat.ContentTest.delta;
-import static dev.toolcall.compat.ContentTest.end;
+import static dev.toolcall.compat.StreamFixtures.delta;
+import static dev.toolcall.compat.StreamFixtures.end;
 import static dev.toolcall.compat.ToolCallStream.*;
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -97,7 +97,7 @@ class ChatPartsTest {
             assertFalse(result.toString().contains(PRIVATE));
         }
         String plain = "<think>示例</think>";
-        assertEquals(plain, ContentTest.pieces(plain).text());
+        assertEquals(plain, StreamFixtures.pieces(plain).text());
         var stream = guarded(Protocol.CHAT, TOOLS, ignored -> {});
         stream.acceptData(delta(plain));
         assertThrows(IllegalStateException.class, stream::separateLeadingThink);

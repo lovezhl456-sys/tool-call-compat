@@ -13,6 +13,25 @@
 
 严格模式有意保守。例如单独的 `<` 留在句尾会被判为残片，工具名出现在函数教学中也可能命中。普通自然语言、任意转义层数和未覆盖的供应商格式不在保证范围内。
 
+### 纯文字技术讲解中的代码示例
+
+2026-12-20 增补。仅在宿主事先限定为纯文字讲解时，可在输入首个事件前调用 `ToolCallStream.guarded(...).allowFencedExamples()`。该选项面向允许显示示例原文的场景。应关闭实际工具与语音播报，且不能根据用户提示或模型自行输出的围栏临时开启。传入的工具名仍用于识别围栏外的具名调用，无法从未知名称推断调用意图。
+
+[FencedExamples](../src/main/java/dev/toolcall/compat/FencedExamples.java) 只允许下列受限形式。宿主授予的是展示权限。即使内容看起来像真实指令，也禁止执行、转为候选或直接传给下个自动执行器。
+
+- 工具示例需要前一非空行有带文字且以 `:` 或 `：` 结尾的引导语。行首可缩进至多三个空格。开头需要 3 至 32 个连续反引号或波浪号，结束行用同一种字符，数量不少于开始行。围栏后面可以继续写正常解释，任何围栏外的工具标记仍受严格检查。
+- 每段工具示例只允许一份完整的 JSON 对象，仅含合法工具名 `name` 与对象型 `arguments`，可包一层 `<tool_call>…</tool_call>`。嵌套调用、重复键、截断结构和混合原生调用均不能作为示例通过。代码、公式和行内占位片段允许使用非 JSON 的语法，仍检查调用键、工具标记和已登记名称。
+- 全轮结束且终态有效后，才把非空正文一次性交给回调。示例随正文保留，结果只能是 `TEXT`。校验失败时不会先输出示例或前缀。等待时间增加，仍受整轮字节上限与单个示例长度限制。默认严格模式继续在命中时立即停止。
+
+以下展示内容在明确开启该选项时可以通过。去掉说明行后，仅有围栏的调用仍会被拦截。
+
+~~~~text
+查询示例：
+```json
+{"name":"lookup","arguments":{"city":"北京"}}
+```
+~~~~
+
 ## 兼容模式下一次请求的生命周期
 
 ~~~mermaid
@@ -102,18 +121,22 @@ lookup({"id":"0007"})
 
 ## 派发前校验的边界
 
-2026-12-19 增补。默认 `ArgumentChecks.validate` 继续处理常用结构约束。需要在本地排除未知约束时，使用 [DispatchSchema](../src/main/java/dev/toolcall/compat/DispatchSchema.java) 支持的两个增强入口。它们只对一份可信的工具定义工作，不下载外部文档，也不执行工具。
+2026-12-20 更新。默认 `ArgumentChecks.validate` 继续处理常用结构约束。需要在本地排除未知约束时，使用 [DispatchSchema](../src/main/java/dev/toolcall/compat/DispatchSchema.java) 支持的两个增强入口。它们只对一份可信的工具定义工作，不下载外部文档，也不执行工具。
 
 | 约束 | 增强入口的处理 |
 |---|---|
 | 结构与组合 | 基础类型、类型数组、布尔 Schema、必填、枚举、常量、`allOf`、`anyOf`、`oneOf`、`not`。数字按数值比较，字符串不自动转换为数字或布尔值 |
 | 引用 | 支持 `#` 与以 `#/` 开始、指向当前文档中已登记子 Schema 的 JSON Pointer，含 `$defs`、`definitions`、`~0` 和 `~1`。拒绝远程引用、百分号编码的片段、未知目标和不消耗参数层级的循环 |
-| 对象与数组 | 显式属性与所有匹配的 `patternProperties` 同时约束，其他字段由 `additionalProperties` 控制。支持对象和数组大小、`prefixItems`、`items`、`uniqueItems`。要求顶层工具参数为对象 |
-| 值域 | 数字上下界和开区间，字符串按 Unicode 码点计长。正则支持字面量、基本字符类、简单重复和单层选择或可选分组。未加锚点时查找匹配片段。复杂正则、后顾、`multipleOf`、`if/then/else` 等在预检时拒绝 |
+| 条件 | `if` 只决定同一层执行 `then` 还是 `else`。`dependentRequired` 按已出现的字段检查必填列表，`dependentSchemas` 检查整个对象。未选中的分支也必须通过定义预检。参考[条件与依赖](https://json-schema.org/draft/2020-12/json-schema-core#section-10.2.2) |
+| 对象与数组 | 顶层工具参数须为对象。`propertyNames` 校验字段名。显式属性与所有匹配的 `patternProperties` 同时约束，其他字段由 `additionalProperties` 控制。支持对象和数组大小、`prefixItems`、`items`、`uniqueItems`、`contains`，可用 `minContains` 和 `maxContains` 限制匹配项总数 |
+| 值域 | 数字支持上下界、开区间与正数 `multipleOf`。使用十进制精确求余，被检数值和步长的有效位数均不超过 512，小数位数的绝对值不超过 4,096。宿主解析 Schema 时也应保留数值精度。字符串按 Unicode 码点计长 |
+| 正则 | 支持字面量、基本字符类、简单重复和单层选择或可选分组。未加锚点时查找匹配片段。仅对 `(?<=a)b` 这样的固定正向后顾，将两段拼接后做字面串查找。两侧均须为 1 至 32 个 ASCII 字母、数字、空格或 `_:@/-` 字符。其他后顾、任意断言及复杂表达式在预检时拒绝 |
 | 注解 | `format`、示例、描述、默认值等不作为断言，也不会补值。显式 `$schema` 仅接受 2020-12 的标准 URI。参考[验证词汇](https://json-schema.org/draft/2020-12/json-schema-validation) |
 | 限制 | 单次最多 4,096 个 Schema 位置、96 层、65,536 单位遍历和匹配预算。单个正则最多 128 个 UTF-16 单元，分支及可变重复受限。预检保守拒绝部分必填无限递归，不能证明任意 Schema 一定有解 |
 
 宿主应按请求和工具定义限制输入体积。遇到不支持的规则、资源上限或参数错误，应停止派发或交由可信的完整验证器。不要把校验失败后的候选直接送往工具。对允许字面代码的输入，不应在组件中自动解码第二次转义或统一删掉控制字符。对只允许已解码文本的工具，可在该字段的 Schema 单独声明约束。
+
+需要核对传入的业务值时，用 [DispatchChecks](../src/main/java/dev/toolcall/compat/DispatchChecks.java) 对比已通过上述校验的参数与本轮可信来源。`checkSources`、`checkObjectIds` 可先检查期望值。`checkArguments` 依 JSON Pointer 核对标量，`checkObjects` 校验整批编号一一对应，允许顺序变化。若来源本身未经确认，值一致也不能证明用户同意或拥有操作权限。
 
 ## 验证入口
 
@@ -121,6 +144,9 @@ lookup({"id":"0007"})
 - [BellwetherTest](../src/test/java/dev/toolcall/compat/BellwetherTest.java) 对固定的 106 条样本回放全部分片计划，同时核对两种模式及原生字段正例。
 - [ChatPartsTest](../src/test/java/dev/toolcall/compat/ChatPartsTest.java) 验证显式推理分离、跨部件标记及未启用时的原有边界。
 - [DispatchSchemaTest](../src/test/java/dev/toolcall/compat/DispatchSchemaTest.java) 对照基础校验、分支、循环引用、正则预算和参数类型。
+- [DispatchConditionsTest](../src/test/java/dev/toolcall/compat/DispatchConditionsTest.java) 覆盖精确倍数、条件分支、字段依赖、数组匹配数与固定字面前缀。
+- [DispatchChecksTest](../src/test/java/dev/toolcall/compat/DispatchChecksTest.java) 检查参数来源与批次对象。
+- [FencedExamplesTest](../src/test/java/dev/toolcall/compat/FencedExamplesTest.java) 检查讲解选项、完整围栏、单切点、原生混合、失败时零回调及旧模式。
 - [GuardedTest](../src/test/java/dev/toolcall/compat/GuardedTest.java) 覆盖命中事件时点、同片尾句、跨片及跨内容块标记、GLM 残片、嵌套 JSON、空工具集、流所有权和错误分类。
 - [ContentTest](../src/test/java/dev/toolcall/compat/ContentTest.java) 对 12 种格式逐个位置拆成两片，另做逐 UTF-16 单元切分。还包括普通文本、重叠前缀、文档示例、闭合符字面量和残片。
 - [ProtocolTest](../src/test/java/dev/toolcall/compat/ProtocolTest.java) 覆盖多路调用、终态、SSE 任意字节边界、严格 JSON、资源限制、并发隔离和独立复核。

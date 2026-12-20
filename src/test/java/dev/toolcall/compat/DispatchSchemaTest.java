@@ -95,7 +95,7 @@ class DispatchSchemaTest {
             "null", "[]", "{\"type\":\"typo\"}", "{\"required\":[\"x\",\"x\"]}", "{\"enum\":[]}",
             "{\"$ref\":\"file:///unavailable\"}", "{\"$ref\":\"https://example.invalid/schema\"}",
             "{\"$ref\":\"#/missing\"}", "{\"$ref\":\"#/default\",\"default\":{}}",
-            "{\"anyOf\":[true,{\"multipleOf\":2}]}", "{\"pattern\":\"(?<=a)b\"}", "{\"pattern\":\"(a+)+\"}",
+            "{\"anyOf\":[true,{\"multipleOf\":0}]}", "{\"pattern\":\"(?<=a+)b\"}", "{\"pattern\":\"(a+)+\"}",
             "{\"$ref\":\"#\"}", "{\"anyOf\":[true,{\"$ref\":\"#\"}]}", "{\"not\":{\"$ref\":\"#\"}}",
             "{\"properties\":{\"next\":{\"$ref\":\"#\"}},\"required\":[\"next\"]}",
             "{\"minItems\":1,\"prefixItems\":[{\"$ref\":\"#\"}]}",

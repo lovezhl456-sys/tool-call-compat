@@ -14,7 +14,7 @@ import java.util.Set;
 import java.util.concurrent.Executors;
 import java.util.stream.IntStream;
 
-import static dev.toolcall.compat.ContentTest.*;
+import static dev.toolcall.compat.StreamFixtures.*;
 import static dev.toolcall.compat.ToolCallStream.*;
 import static org.junit.jupiter.api.Assertions.*;
 

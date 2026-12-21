@@ -2,6 +2,8 @@
 
 给 **JDK 21** 的 SSE 客户端加一层工具调用解析。支持 Qwen 百炼兼容接口、DeepSeek、OpenAI Chat Completions 和 OpenAI Responses 的函数工具。库只消费响应，网络请求、密钥、授权和工具执行都由宿主负责。
 
+将 [AGENTS.md](AGENTS.md) 交给 DeepSeek Flash 等助手，可直接从合成样例追踪一次 `REVIEW`，再对照原生调用。
+
 0.4.1 提取共享参数约束，保留现有公开 API。升级验证见[旧调用方回归](#旧调用方回归)。
 
 **0.4.0 可按可信来源核对参数和整批对象，增加条件校验和纯文字讲解选项。** 原构造器继续使用兼容模式。需要中止异常正文时，改用 `ToolCallStream.guarded(...)`。备用模型由调用方选择，组件不会发起请求或自动重试。

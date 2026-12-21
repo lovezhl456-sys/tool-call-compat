@@ -2,6 +2,8 @@
 
 给 **JDK 21** 的 SSE 客户端加一层工具调用解析。支持 Qwen 百炼兼容接口、DeepSeek、OpenAI Chat Completions 和 OpenAI Responses 的函数工具。库只消费响应，网络请求、密钥、授权和工具执行都由宿主负责。
 
+0.4.1 提取共享参数约束，保留现有公开 API。升级验证见[旧调用方回归](#旧调用方回归)。
+
 **0.4.0 可按可信来源核对参数和整批对象，增加条件校验和纯文字讲解选项。** 原构造器继续使用兼容模式。需要中止异常正文时，改用 `ToolCallStream.guarded(...)`。备用模型由调用方选择，组件不会发起请求或自动重试。
 
 同一份 [Qwen 合成输入](examples/qwen.sse) 在两种模式下的表现如下。
@@ -26,7 +28,7 @@ git clone https://github.com/lovezhl456-sys/tool-call-compat.git
 cd tool-call-compat
 mvn clean install
 mvn org.apache.maven.plugins:maven-dependency-plugin:3.11.0:build-classpath -Dmdep.outputFile=target/classpath.txt -DincludeScope=runtime
-CP="target/tool-call-compat-0.4.0.jar:$(cat target/classpath.txt)"
+CP="target/tool-call-compat-0.4.1.jar:$(cat target/classpath.txt)"
 java --class-path "$CP" examples/ReadStream.java chat < examples/chat.sse
 java --class-path "$CP" examples/ReadStream.java chat --show-text < examples/qwen.sse
 java --class-path "$CP" examples/ReadStream.java chat < examples/deepseek.sse
@@ -50,7 +52,7 @@ java --class-path "$CP" examples/GuardedFallback.java examples/qwen.sse examples
 <dependency>
   <groupId>dev.toolcall</groupId>
   <artifactId>tool-call-compat</artifactId>
-  <version>0.4.0</version>
+  <version>0.4.1</version>
 </dependency>
 ~~~
 
@@ -199,3 +201,19 @@ DispatchChecks.checkObjects(validatedArguments, "/order/id", orderIds);
 ## 可选的 DeepSeek 双轮示例
 
 [DeepSeekRoundTrip.java](examples/DeepSeekRoundTrip.java) 默认不联网。仅在已配置环境变量 `DEEPSEEK_API_KEY` 且接受费用时，用 `java --class-path "$CP" examples/DeepSeekRoundTrip.java --live` 运行。它最多向 DeepSeek 官方端点发出两次合成请求。首轮原生调用通过校验后，本地工具生成一段随机校验值，第二轮核对模型是否原样返回。不要把真实密钥作为命令行参数。
+
+## 旧调用方回归
+
+在 JDK 21 上使用含 0.4.0 历史的 Git 检出目录。先分别构建固定基线、当前版本和各自的运行时类路径，再执行[兼容检查](scripts/check_upgrade.py)。
+
+~~~sh
+previous=$(mktemp -d)
+git archive afad2dc1b7240726b1515e2b247b3f18d8931efe | tar -x -C "$previous"
+classpath=org.apache.maven.plugins:maven-dependency-plugin:3.11.0:build-classpath
+mvn -B -ntp -f "$previous/pom.xml" package -DskipTests "$classpath" -Dmdep.outputFile=target/classpath.txt -DincludeScope=runtime
+mvn -B -ntp verify "$classpath" -Dmdep.outputFile=target/classpath.txt -DincludeScope=runtime
+python3 scripts/check_regression.py --all
+python3 scripts/check_upgrade.py "$previous"
+~~~
+
+旧版 ReadStream、GuardedFallback 和派发示例只编译一次。两个独立 JVM 类路径分别执行原生调用、需复核候选、备用模型阻断与严格参数校验，包括编号前导零和小数精度。全程使用固定样本，未连接模型。[持续集成](.github/workflows/regression.yml)同时运行测试套件和上述兼容检查。

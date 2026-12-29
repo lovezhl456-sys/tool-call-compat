@@ -2,20 +2,28 @@
 import argparse
 import json
 from pathlib import Path
-import re
 import subprocess
 from xml.etree import ElementTree
 
 ROOT = Path(__file__).resolve().parents[1]
+PACKAGE = "dev.toolcall.compat"
+# 用全限定名锁定基线，避免同名的子包测试替代原套件。新套件仍会自动发现。
+MINIMUM_BY_NAME = {
+    "ArkStreamTest": 8, "SeedXmlTest": 8, "SeedCorpusTest": 63,
+    "BellwetherTest": 106, "ChatPartsTest": 5, "CommunityCorpusTest": 255, "ContentTest": 32,
+    "DispatchChecksTest": 12, "DispatchConditionsTest": 41, "DispatchSchemaTest": 26,
+    "FencedExamplesTest": 26, "GuardedTest": 35, "PrivacyTest": 6, "ProtocolTest": 23,
+    "ResponsesTest": 8, "chat.ToolNameTest": 24,
+}
+MINIMUM = {f"{PACKAGE}.{name}": count for name, count in MINIMUM_BY_NAME.items()}
 
 
-def report_count(name, suite_name, expected=None):
-    report = ROOT / "target/surefire-reports" / f"TEST-dev.toolcall.compat.{suite_name}.xml"
+def report_count(name, expected_class, expected=None):
+    report = ROOT / "target/surefire-reports" / f"TEST-{expected_class}.xml"
     if not report.is_file():
         raise SystemExit(f"缺少 {name} 测试报告")
     suite = ElementTree.parse(report).getroot()
     executed = suite.findall("testcase")
-    expected_class = f"dev.toolcall.compat.{suite_name}"
     if expected is None:
         expected = len(executed)
     if (suite.get("name") != expected_class or any(item.get("classname") != expected_class for item in executed)
@@ -32,51 +40,89 @@ def verify(name, suite_name, expected):
     cases = [json.loads(line)["id"] for line in data.read_text(encoding="utf-8").splitlines()]
     if len(cases) != expected or not all(cases) or len(set(cases)) != expected:
         raise SystemExit(f"{name} 样本数异常或 ID 缺失、重复")
-    print(f"{name}: {report_count(name, suite_name, expected)}/{expected}")
+    qualified = f"{PACKAGE}.{suite_name}"
+    print(f"{name}: {report_count(name, qualified, expected)}/{expected}")
 
 
-def check_validation_dependencies():
-    """以实际编译结果核对依赖，同时覆盖静态导入和嵌套类。"""
+def dependency_graph(lines):
+    """保留子包，内部类及匿名类的依赖归入各自的顶层类。"""
+    graph = {}
+    for line in lines:
+        fields = line.split()
+        if len(fields) < 3 or fields[1] != "->":
+            continue
+        source, target = (fields[i].split("$", 1)[0] for i in (0, 2))
+        if source != target:
+            graph.setdefault(source, set()).add(target)
+    return graph
+
+
+def compiled_dependencies(directory):
     result = subprocess.run(
-        ["jdeps", "-verbose:class", "-filter:none", str(ROOT / "target/classes")],
+        ["jdeps", "-verbose:class", "-filter:none", str(directory)],
         text=True, stdout=subprocess.PIPE, check=True,
     )
+    return dependency_graph(result.stdout.splitlines())
+
+
+def check_module_dependencies():
+    classes = ROOT / "target/classes"
+    graph = compiled_dependencies(classes)
     prohibited = {
         "DispatchSchema": {"ArgumentChecks"},
-        "ValueConstraints": {"ArgumentChecks", "DispatchSchema"},
+        "SchemaDefinition": {"ArgumentChecks", "DispatchSchema"},
+        "ValueConstraints": {"ArgumentChecks", "DispatchSchema", "SchemaDefinition"},
+        "ToolMarkers": {"ContentFilter", "ChatFrames", "ResponseFrames"},
+        "ChatContent": {"ChatFrames", "ResponseFrames"},
+        "ContentFilter": {"ChatContent", "ChatFrames", "ResponseFrames"},
+        "CallContext": {"ContentFilter", "ChatFrames", "ResponseFrames"},
     }
-    graph = {}
-    for line in result.stdout.splitlines():
-        match = re.match(r"\s*dev\.toolcall\.compat\.(\w+)[^ ]* +-> +dev\.toolcall\.compat\.(\w+)", line)
-        if match:
-            graph.setdefault(match[1], set()).add(match[2])
     for source, forbidden in prohibited.items():
-        if source not in graph:
+        qualified = f"{PACKAGE}.{source}"
+        if qualified not in graph:
             raise SystemExit(f"缺少 {source} 编译依赖，请先执行 mvn verify")
-        unexpected = graph[source] & forbidden
+        unexpected = graph[qualified] & {f"{PACKAGE}.{name}" for name in forbidden}
         if unexpected:
             raise SystemExit(f"{source} 反向依赖 {sorted(unexpected)}")
-    print("基础校验、派发校验和共享约束的依赖方向正常")
+
+    # 引用 Call、Failure 等嵌套类型也会让 jdeps 列出外层类。用 JVM 描述符单独检查实例依赖。
+    descriptors = subprocess.run(
+        ["javap", "-p", "-s", "-classpath", str(classes),
+         *(f"{PACKAGE}.{name}" for name in ("ChatFrames", "ChatContent", "ResponseFrames", "ContentFilter",
+                                            "CallContext", "XmlCapture", "Capture$Bare"))],
+        text=True, stdout=subprocess.PIPE, check=True,
+    )
+    if "Ldev/toolcall/compat/ToolCallStream;" in descriptors.stdout:
+        raise SystemExit("协议和正文解析不能依赖完整 ToolCallStream 实例")
+    print("参数校验、标记表及流解析依赖方向正常")
+
+
+def discover_suites():
+    source = ROOT / "src/test/java"
+    return {".".join(file.relative_to(source).with_suffix("").parts)
+            for file in source.rglob("*Test.java")}
+
+
+def check_fixture_dependencies(tests, graph):
+    # 基于编译结果检查，覆盖静态导入和跨包引用，允许共享独立夹具。
+    for source, references in graph.items():
+        used = (references & tests) - {source}
+        if used:
+            raise SystemExit(f"{source} 直接依赖测试 {sorted(used)}，请使用独立测试夹具")
 
 
 def all_suites():
-    source = ROOT / "src/test/java/dev/toolcall/compat"
-    tests = {file.stem for file in source.glob("*Test.java")}
-    required = {"DispatchChecksTest": 12, "DispatchConditionsTest": 41, "FencedExamplesTest": 26,
-                "CommunityCorpusTest": 255, "BellwetherTest": 106}
-    if not required.keys() <= tests:
-        raise SystemExit("缺少必需的测试套件")
+    tests = discover_suites()
+    missing = MINIMUM.keys() - tests
+    if missing:
+        raise SystemExit(f"缺少必需的测试套件 {sorted(missing)}")
     total = 0
     for suite in sorted(tests):
         count = report_count(suite, suite)
-        if count < required.get(suite, 1):
+        if count < MINIMUM.get(suite, 1):
             raise SystemExit(f"{suite} 的回归数量减少，请核对覆盖范围")
         total += count
-    for file in source.glob("*.java"):
-        # 共用事件、消息和终态构造逻辑放在测试夹具，避免依赖用例的运行顺序。
-        references = set(re.findall(r"\b([A-Za-z_$][\w$]*Test)\s*\.", file.read_text(encoding="utf-8")))
-        if (references & tests) - {file.stem}:
-            raise SystemExit(f"{file.name} 直接依赖其他用例，请使用独立测试夹具")
+    check_fixture_dependencies(tests, compiled_dependencies(ROOT / "target/test-classes"))
     print(f"已检查 {len(tests)} 个测试套件，共 {total} 项")
 
 
@@ -87,5 +133,6 @@ if __name__ == "__main__":
     verify("CanIToolCall", "CommunityCorpusTest", 255)
     verify("Bellwether", "BellwetherTest", 106)
     if options.all:
+        verify("Seed", "SeedCorpusTest", 63)
         all_suites()
-        check_validation_dependencies()
+        check_module_dependencies()

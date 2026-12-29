@@ -1,11 +1,13 @@
 package dev.toolcall.compat;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 
 import java.util.HashMap;
 import java.util.Map;
 
 import static dev.toolcall.compat.ToolCallStream.*;
+import static dev.toolcall.compat.ToolCallStream.Failure.fail;
 
 /** 一个 Responses 输出项在声明、增量、单项终态与整轮快照之间的一致性检查。 */
 final class ResponseItem {
@@ -13,6 +15,7 @@ final class ResponseItem {
     private String callId;
     private String name;
     private String type;
+    private String encryptedContent;
     private boolean added;
     private boolean done;
 
@@ -65,6 +68,18 @@ final class ResponseItem {
         callId = Json.consistent(callId, Json.optional(item, "call_id"));
         name = Json.consistent(name, Json.optional(item, "name"));
         type = Json.consistent(type, Json.required(item, "type"));
+        if ("reasoning".equals(type)) {
+            // 方舟可能只在 added 或 done 下发完整密文。这里是快照，不能当作增量累加。
+            encryptedContent = Json.consistent(encryptedContent, Json.optional(item, "encrypted_content"));
+        }
+    }
+
+    void restoreReasoning(JsonNode snapshot) {
+        if (encryptedContent == null || !snapshot.path("encrypted_content").asText("").isEmpty()) return;
+        // 只向身份可核对的同一推理项回填，不跨项补值。
+        if (itemId == null || !itemId.equals(Json.optional(snapshot, "id"))) throw fail(Code.BAD_ID);
+        if (!(snapshot instanceof ObjectNode item)) throw fail(Code.PROTOCOL);
+        item.put("encrypted_content", encryptedContent);
     }
 
     void acceptArguments(JsonNode event, boolean isSnapshot, int maxChars) {

@@ -11,18 +11,21 @@ import java.util.Map;
 import java.util.Set;
 
 import static dev.toolcall.compat.ToolCallStream.*;
+import static dev.toolcall.compat.ToolCallStream.Failure.fail;
 
 /** Responses 按 output_index 分组。只有整轮 completed 才能提交，单项 done 只提供核对依据。 */
-final class ResponseFrames implements Frames {
-    private final ToolCallStream stream;
+final class ResponseFrames implements ProtocolFrames {
+    private final CallContext context;
+    private final ContentFilter content;
     private final Map<Integer, ResponseItem> items = new HashMap<>();
     private final StringBuilder streamedText = new StringBuilder();
     private ObjectNode result;
     private String responseId;
     private long lastSequence = -1;
 
-    ResponseFrames(ToolCallStream stream) {
-        this.stream = stream;
+    ResponseFrames(CallContext context, ContentFilter content) {
+        this.context = context;
+        this.content = content;
     }
 
     @Override
@@ -42,14 +45,14 @@ final class ResponseFrames implements Frames {
             case "response.output_item.added" -> item(event).start(event.path("item"));
             case "response.output_item.done" -> item(event).finish(event.path("item"));
             case "response.function_call_arguments.delta", "response.function_call_arguments.done" ->
-                    item(event).acceptArguments(event, type.endsWith(".done"), stream.limits.maxFragmentChars());
+                    item(event).acceptArguments(event, type.endsWith(".done"), context.limits.maxFragmentChars());
             case "response.content_part.added", "response.content_part.done" ->
                     item(event).acceptPart(event, type.endsWith(".done"));
             case "response.output_text.delta", "response.output_text.done" -> {
                 String delta = item(event).acceptText(event, type.endsWith(".done"));
                 if (delta != null) {
                     streamedText.append(delta);
-                    stream.text(delta);
+                    content.accept(delta);
                 }
             }
             // 推理、注释和统计均不进入正文。续传使用最终快照。
@@ -110,9 +113,11 @@ final class ResponseFrames implements Frames {
             if (observed != null) observed.checkSnapshot(item);
             checkIdentityAndStatus(item, itemIds);
             switch (Json.required(item, "type")) {
-                case "reasoning" -> { }
+                case "reasoning" -> {
+                    if (observed != null) observed.restoreReasoning(item);
+                }
                 case "function_call" ->
-                        stream.addNativeCall(calls, item.get("call_id"), item.get("name"), item.get("arguments"));
+                        context.addNativeCall(calls, item.get("call_id"), item.get("name"), item.get("arguments"));
                 case "message" -> collectText(item, textBlocks, rawText);
                 default -> throw fail(Code.PROTOCOL);
             }
@@ -120,9 +125,9 @@ final class ResponseFrames implements Frames {
 
         // 兼容只有最终快照的服务。已发出的增量与最终正文必须一致。
         String text = rawText.toString();
-        if (streamedText.isEmpty()) stream.text(text);
+        if (streamedText.isEmpty()) content.accept(text);
         else if (!text.contentEquals(streamedText)) throw fail(Code.CONFLICT);
-        if (!stream.finishText().equals(text)) cleanTextBlocks(textBlocks);
+        if (!content.finish().equals(text)) cleanTextBlocks(textBlocks);
     }
 
     private static void checkIdentityAndStatus(JsonNode item, Set<String> seen) {
@@ -151,7 +156,7 @@ final class ResponseFrames implements Frames {
         for (ObjectNode block : blocks) {
             String original = block.path("text").textValue();
             int end = offset + original.length();
-            String cleaned = stream.cleanRange(offset, end);
+            String cleaned = content.cleanRange(offset, end);
             if (!cleaned.equals(original)) {
                 block.put("text", cleaned);
                 block.putArray("annotations");

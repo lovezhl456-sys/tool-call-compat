@@ -3,6 +3,7 @@ package dev.toolcall.compat;
 import java.util.function.Consumer;
 
 import static dev.toolcall.compat.ToolCallStream.*;
+import static dev.toolcall.compat.ToolCallStream.Failure.fail;
 
 /** 只在明确选择的纯讲解请求中使用。不会从示例恢复候选或原生调用。 */
 final class FencedExamples {

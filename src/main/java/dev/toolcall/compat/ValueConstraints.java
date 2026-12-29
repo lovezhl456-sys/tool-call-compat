@@ -3,7 +3,7 @@ package dev.toolcall.compat;
 import com.fasterxml.jackson.databind.JsonNode;
 
 import static dev.toolcall.compat.ToolCallStream.Code;
-import static dev.toolcall.compat.ToolCallStream.fail;
+import static dev.toolcall.compat.ToolCallStream.Failure.fail;
 
 /** 不遍历子 Schema。递归方式和受支持的关键词由各入口决定。 */
 final class ValueConstraints {

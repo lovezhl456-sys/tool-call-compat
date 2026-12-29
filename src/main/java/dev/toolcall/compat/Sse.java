@@ -9,6 +9,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.function.Predicate;
 
 import static dev.toolcall.compat.ToolCallStream.*;
+import static dev.toolcall.compat.ToolCallStream.Failure.fail;
 
 /** 先识别行末字节，再对整行严格解码。网络分块可以落在 UTF-8 字符或 CRLF 的中间。 */
 final class Sse {

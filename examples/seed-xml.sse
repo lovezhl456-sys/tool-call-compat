@@ -1,0 +1,6 @@
+data: {"choices":[{"index":0,"delta":{"role":"assistant","content":"我来查一下。<seed:to"}}]}
+
+data: {"choices":[{"index":0,"delta":{"content":"ol_call><function name=\"lookup\"><parameter name=\"id\" string=\"true\">0007</parameter></function></seed:tool_call>"},"finish_reason":"stop"}]}
+
+data: [DONE]
+

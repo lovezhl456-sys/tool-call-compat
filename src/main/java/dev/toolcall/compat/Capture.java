@@ -6,6 +6,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 import static dev.toolcall.compat.ToolCallStream.*;
+import static dev.toolcall.compat.ToolCallStream.Failure.fail;
 
 /** 一段疑似工具调用的增量解析。push 返回 true 后才能调用 found 取出候选。 */
 interface Capture {
@@ -42,15 +43,15 @@ interface Capture {
     final class Bare implements Capture {
         private final String name;
         private final boolean parenthesized;
-        private final ToolCallStream stream;
+        private final CallContext context;
         private final StringBuilder data = new StringBuilder();
         private final Balance balance = new Balance();
         private boolean awaitingParenthesis;
 
-        Bare(String name, boolean parenthesized, ToolCallStream stream) {
+        Bare(String name, boolean parenthesized, CallContext context) {
             this.name = name;
             this.parenthesized = parenthesized;
-            this.stream = stream;
+            this.context = context;
         }
 
         @Override
@@ -72,13 +73,13 @@ interface Capture {
 
         @Override
         public List<Candidate> found() {
-            if (name == null) return decode(data.toString(), false, stream);
+            if (name == null) return decode(data.toString(), false, context);
             String arguments = Json.arguments(data.toString()).toString();
             return List.of(new Candidate("named-json", name, arguments));
         }
     }
 
-    static List<Candidate> decode(String data, boolean wrapped, ToolCallStream stream) {
+    static List<Candidate> decode(String data, boolean wrapped, CallContext context) {
         JsonNode root = Json.parse(data, Code.BAD_ARGUMENTS);
         if (root.has("tool_calls")) {
             wrapped = true;
@@ -95,11 +96,11 @@ interface Capture {
                 continue;
             }
             String name = Json.required(function, "name");
-            if (!stream.tools.contains(name)) throw fail(Code.UNLISTED_TOOL);
+            if (!context.tools.contains(name)) throw fail(Code.UNLISTED_TOOL);
             JsonNode arguments = function.get("arguments");
             String source = arguments.isTextual() ? arguments.textValue() : arguments.toString();
             String normalized = Json.arguments(source).toString();
-            if (result.size() >= stream.limits.maxCalls()) throw fail(Code.LIMIT);
+            if (result.size() >= context.limits.maxCalls()) throw fail(Code.LIMIT);
             result.add(new Candidate(format, name, normalized));
         }
 

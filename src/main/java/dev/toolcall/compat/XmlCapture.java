@@ -8,6 +8,7 @@ import java.util.Set;
 import java.util.regex.Pattern;
 
 import static dev.toolcall.compat.ToolCallStream.*;
+import static dev.toolcall.compat.ToolCallStream.Failure.fail;
 
 /**
  * 仅处理已知标签，不解析 DTD、外部实体或表达式。
@@ -15,11 +16,13 @@ import static dev.toolcall.compat.ToolCallStream.*;
  */
 final class XmlCapture implements Capture {
     private static final int MAX_TAG_CHARS = 512;
+    private static final String SEED = "seed:tool_call";
     private static final Set<String> WRAPPERS = Set.of(
-            "tool_call", "tool_calls", "qwen:tool_call", "calls", "function_calls");
+            "tool_call", "tool_calls", "qwen:tool_call", "calls", "function_calls", SEED);
     private static final String NAME = "(?<name>[A-Za-z0-9_.:-]{1,128})";
     private static final String QUOTED_NAME = "\\s+name\\s*=\\s*(['\"])" + NAME + "\\1";
     private static final Pattern FUNCTION = Pattern.compile("function=" + NAME);
+    private static final Pattern NAMED_FUNCTION = Pattern.compile("function" + QUOTED_NAME);
     private static final Pattern INVOKE = Pattern.compile("invoke" + QUOTED_NAME);
     private static final Pattern PARAMETER = Pattern.compile("parameter=" + NAME);
     private static final Pattern NAMED_PARAMETER = Pattern.compile("parameter" + QUOTED_NAME
@@ -29,7 +32,7 @@ final class XmlCapture implements Capture {
     private static final Pattern NESTED_PARAMETER = Pattern.compile("<(?:" + DSML_PREFIX + ")?(?:"
             + NAMED_PARAMETER.pattern() + "|parameter=[a-zA-Z0-9_.:-]{1,128})>");
 
-    private final ToolCallStream stream;
+    private final CallContext context;
     private final List<Candidate> calls = new ArrayList<>();
     private final StringBuilder tag = new StringBuilder();
     private final StringBuilder value = new StringBuilder();
@@ -37,6 +40,7 @@ final class XmlCapture implements Capture {
     // 由外向内分别为可选包装、函数、参数。每个层级只接受与开头匹配的结束标签。
     private String prefix;
     private String wrapperEnd;
+    private boolean seed;
     private String callEnd;
     private String function;
     private String format;
@@ -46,8 +50,8 @@ final class XmlCapture implements Capture {
     private String stringFlag;
     private Balance json;
 
-    XmlCapture(ToolCallStream stream) {
-        this.stream = stream;
+    XmlCapture(CallContext context) {
+        this.context = context;
     }
 
     @Override
@@ -85,13 +89,13 @@ final class XmlCapture implements Capture {
     }
 
     private boolean canStartJson(char c) {
-        return (c == '{' || c == '[') && wrapperEnd != null && function == null && calls.isEmpty();
+        return !seed && (c == '{' || c == '[') && wrapperEnd != null && function == null && calls.isEmpty();
     }
 
     private void readJson(char c) {
         value.append(c);
         if (!json.push(c)) return;
-        calls.addAll(Capture.decode(value.toString(), true, stream));
+        calls.addAll(Capture.decode(value.toString(), true, context));
         json = null;
         value.setLength(0);
     }
@@ -112,7 +116,7 @@ final class XmlCapture implements Capture {
             return true;
         }
         if (token.equals(callEnd)) {
-            if (calls.size() >= stream.limits.maxCalls()) throw fail(Code.LIMIT);
+            if (calls.size() >= context.limits.maxCalls()) throw fail(Code.LIMIT);
             calls.add(new Candidate(format, function, arguments.toString()));
             function = null;
             callEnd = null;
@@ -121,6 +125,8 @@ final class XmlCapture implements Capture {
 
         String body = stripMatchingPrefix(token);
         if (wrapperEnd == null && function == null && WRAPPERS.contains(body)) {
+            seed = SEED.equals(body);
+            if (seed && !prefix.isEmpty()) throw fail(Code.PARTIAL_MARKUP);
             wrapperEnd = "/" + token;
         } else if (function == null) {
             openFunction(body);
@@ -141,7 +147,16 @@ final class XmlCapture implements Capture {
     private void openFunction(String body) {
         var simple = FUNCTION.matcher(body);
         var invoke = INVOKE.matcher(body);
-        if (simple.matches()) {
+        if (seed) {
+            // 每个 Seed 外层块只对应一个函数。托管模型的属性写法只在此块内识别。
+            var named = NAMED_FUNCTION.matcher(body);
+            if (!calls.isEmpty()) throw fail(Code.PARTIAL_MARKUP);
+            if (simple.matches()) function = simple.group("name");
+            else if (named.matches()) function = named.group("name");
+            else throw fail(Code.PARTIAL_MARKUP);
+            callEnd = "/function";
+            format = "seed-xml";
+        } else if (simple.matches()) {
             function = simple.group("name");
             callEnd = "/" + prefix + "function";
             format = "function-xml";
@@ -152,7 +167,7 @@ final class XmlCapture implements Capture {
         } else {
             throw fail(Code.PARTIAL_MARKUP);
         }
-        if (!stream.tools.contains(function)) throw fail(Code.UNLISTED_TOOL);
+        if (!context.tools.contains(function)) throw fail(Code.UNLISTED_TOOL);
         if (!prefix.isEmpty()) format = "dsml";
         arguments = Json.obj();
     }
@@ -175,8 +190,15 @@ final class XmlCapture implements Capture {
 
     private void putParameter(String raw) {
         // 参数缺失闭合符和字面示例在这里不可区分。原样保留候选并提示宿主，不猜测第二个参数。
-        if (NESTED_PARAMETER.matcher(raw).find()) stream.notices.add(Notice.AMBIGUOUS_PARAMETER);
-        String data = decodeValue(raw);
+        if (NESTED_PARAMETER.matcher(raw).find()) context.note(Notice.AMBIGUOUS_PARAMETER);
+        // Seed 模板紧贴标签写入原值，换行、实体字面量和看似 JSON 的字符串都可能是业务数据。
+        // 未声明类型时不猜测，也不执行 Python 表达式。具名参数显式声明 false 才按 JSON 解码。
+        if (seed && stringFlag == null) {
+            Json.checkUnicode(raw);
+            arguments.put(parameter, raw);
+            return;
+        }
+        String data = seed ? decodeEntities(raw) : decodeValue(raw);
         if ("false".equals(stringFlag)) {
             arguments.set(parameter, Json.parse(data, Code.BAD_ARGUMENTS));
             return;
@@ -200,6 +222,10 @@ final class XmlCapture implements Capture {
         else if (raw.startsWith("\n")) raw = raw.substring(1);
         if (raw.endsWith("\r\n")) raw = raw.substring(0, raw.length() - 2);
         else if (raw.endsWith("\n")) raw = raw.substring(0, raw.length() - 1);
+        return decodeEntities(raw);
+    }
+
+    private static String decodeEntities(String raw) {
         String data = raw.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"")
                 .replace("&apos;", "'").replace("&amp;", "&");
         Json.checkUnicode(data);

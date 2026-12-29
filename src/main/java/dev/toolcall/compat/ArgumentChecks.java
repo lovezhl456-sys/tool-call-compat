@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
 import static dev.toolcall.compat.ToolCallStream.*;
+import static dev.toolcall.compat.ToolCallStream.Failure.fail;
 
 /**
  * 工具输入的常用结构约束。接受调用者登记的可信 Schema，不请求外部引用。
@@ -23,7 +24,7 @@ public final class ArgumentChecks {
      * 不访问外部资源，遇到不支持的 Schema 抛出 UNSUPPORTED_SCHEMA。
      */
     public static void checkDispatchSchema(JsonNode schema) {
-        new DispatchSchema(schema);
+        new SchemaDefinition(schema);
     }
 
     /** 先检查整个 Schema，再验证单次原生调用的参数。原有 validate 的语义保持不变。 */

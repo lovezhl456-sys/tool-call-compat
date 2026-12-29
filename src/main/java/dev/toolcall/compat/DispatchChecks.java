@@ -7,7 +7,7 @@ import java.util.Map;
 import java.util.Set;
 
 import static dev.toolcall.compat.ToolCallStream.Code.BAD_ARGUMENTS;
-import static dev.toolcall.compat.ToolCallStream.fail;
+import static dev.toolcall.compat.ToolCallStream.Failure.fail;
 
 /**
  * 对已经过 Schema 校验的调用再核对业务输入。期望值由宿主从本轮已确认的来源读取。

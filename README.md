@@ -1,12 +1,14 @@
 # Tool Call Compat
 
-给 **JDK 21** 的 SSE 客户端加一层工具调用解析。支持 Qwen 百炼兼容接口、DeepSeek、OpenAI Chat Completions 和 OpenAI Responses 的函数工具。库只消费响应，网络请求、密钥、授权和工具执行都由宿主负责。
+给 **JDK 21** 的 SSE 客户端加一层工具调用解析。支持 Qwen 百炼兼容接口、DeepSeek、OpenAI 和火山方舟豆包的函数工具，按 Chat Completions 或 Responses 协议解析。库只消费响应，网络请求、密钥、授权和工具执行都由宿主负责。
 
 [Agent 文档](docs/agent/README.md) · [项目约定](AGENTS.md) · [可直接使用的提示词](docs/agent/prompts.md)
 
 在编程工具中打开项目根目录，使用 DeepSeek Flash 等模型时，先让助手读取 `AGENTS.md`。用仓内 DeepSeek 合成响应学习解析，再用原生调用对照派发边界。
 
-0.4.1 提取共享参数约束，保留现有公开 API。升级验证见[旧调用方回归](#旧调用方回归)。
+**0.5.0 增加[豆包与 Seed 兼容](docs/doubao.md)。** 支持方舟推理密文续传、两种 Seed XML 工具块和可选的 Seed 推理前缀分离。正文候选必须复核。
+
+**0.4.2 修复 Chat 原生工具名分片误合并。** 例如收到 `re`、`re`、`ad`，只登记 `reread` 时保留完整名称。同时登记 `read` 和 `reread` 时，两种解释都有可能，整轮返回 `Failure(CONFLICT)`。兼容与严格模式共用此规则，公开 API 保持不变。升级验证见[旧调用方回归](#旧调用方回归)。
 
 **0.4.0 可按可信来源核对参数和整批对象，增加条件校验和纯文字讲解选项。** 原构造器继续使用兼容模式。需要中止异常正文时，改用 `ToolCallStream.guarded(...)`。备用模型由调用方选择，组件不会发起请求或自动重试。
 
@@ -32,7 +34,7 @@ git clone https://github.com/lovezhl456-sys/tool-call-compat.git
 cd tool-call-compat
 mvn clean install
 mvn org.apache.maven.plugins:maven-dependency-plugin:3.11.0:build-classpath -Dmdep.outputFile=target/classpath.txt -DincludeScope=runtime
-CP="target/tool-call-compat-0.4.1.jar:$(cat target/classpath.txt)"
+CP="target/tool-call-compat-0.5.0.jar:$(cat target/classpath.txt)"
 java --class-path "$CP" examples/ReadStream.java chat < examples/chat.sse
 java --class-path "$CP" examples/ReadStream.java chat --show-text < examples/qwen.sse
 java --class-path "$CP" examples/ReadStream.java chat < examples/deepseek.sse
@@ -50,13 +52,21 @@ java --class-path "$CP" examples/GuardedFallback.java examples/qwen.sse examples
 
 ## 接到自己的 SSE 模块
 
-`mvn clean install` 将组件安装到当前 Maven 本地仓库。它依赖 Jackson Databind 2.x 及其传递依赖，尚未发布到 Maven Central。业务项目的 POM 加入以下依赖。
+[下载 0.5.0 制品](https://github.com/lovezhl456-sys/tool-call-compat/releases/tag/v0.5.0)。把 JAR、同名 POM 和 `SHA256SUMS` 放在同一个目录，校验后安装到本地 Maven 仓库。POM 用于解析 Jackson Databind 及其传递依赖。
+
+~~~sh
+shasum -a 256 -c SHA256SUMS
+mvn org.apache.maven.plugins:maven-install-plugin:3.2.0:install-file \
+  -Dfile=tool-call-compat-0.5.0.jar -DpomFile=tool-call-compat-0.5.0.pom
+~~~
+
+也可以从源码运行 `mvn clean install`。本版本未发布到 Maven Central。业务项目的 POM 加入以下依赖。
 
 ~~~xml
 <dependency>
   <groupId>dev.toolcall</groupId>
   <artifactId>tool-call-compat</artifactId>
-  <version>0.4.1</version>
+  <version>0.5.0</version>
 </dependency>
 ~~~
 
@@ -102,7 +112,7 @@ public final class ChatTurn {
 默认只接收字符串或空内容。确认服务商的返回形状后，在输入首个事件之前按需开启以下选项。两者均可用于兼容或严格模式，仅适用于 Chat。
 
 - `stream.allowChatParts()` 接受由 `{"type":"text","text":"…"}` 和 `{"type":"think","think":"…"}` 组成的数组。只有 text 部件进入同一正文检测器。未知部件、拒答和冲突推理会使本轮失败。
-- `stream.separateLeadingThink()` 处理确定使用 `<think>…</think>` 前缀的接口。仅拆分绝对开头的第一段，支持跨事件闭合。未闭合的推理段不能完成，普通正文中的同形示例仍按正文处理。若服务商已经单独返回推理，请保持此选项关闭。
+- `stream.separateLeadingThink()` 处理确定使用 `<think>…</think>` 或 `<seed:think>…</seed:think>` 前缀的接口。仅拆分绝对开头的第一段，支持跨事件闭合。未闭合的推理段不能完成，普通正文中的同形示例仍按正文处理。若服务商已经单独返回推理，请保持此选项关闭。
 
 分离出的内容只在 `responseJson()` 中以 `reasoning_content` 保留。回调收不到这部分，仍须限制续传记录、日志和错误报告的访问。
 
@@ -199,8 +209,8 @@ DispatchChecks.checkObjects(validatedArguments, "/order/id", orderIds);
 - `ToolCallStream.Limits` 默认限制每轮 1 MiB、单段工具内容 65,536 个 UTF-16 单元、32 个调用。组件保留有界的正文和终态，回调同步执行。
 - 普通文本可在当前回调交付。标签、裸 JSON、工具名前缀和代码围栏可能等到下一片才能判断。`Set.of()` 表示本轮无可用工具。兼容模式原样保留正文，严格模式仍检查已知标签和工具 JSON。两种模式都不会允许未登记的原生调用。
 - GLM 支持限于识别正文中的已知标记。严格模式可能阻断引用工具语法的正常说明，也无法识别所有变体或判断业务承诺是否真实。
-- `mvn test` 默认运行切分、异常、协议冲突、隐私测试和 [CanIToolCall 255 条与 Bellwether 106 条回归](docs/community-tests.md)。单跑社区用例可用 `mvn -Dtest=CommunityCorpusTest,BellwetherTest test`。样本保存在测试资源目录，不需要模型密钥，也不进入运行 JAR。
-- [持续回归](.github/workflows/regression.yml)执行 `mvn verify` 和 `python3 scripts/check_regression.py --all`，核对所有测试套件及两组语料的实际执行情况。用例之间不互相导入，共用的事件与终态消息放在测试包内的 [StreamFixtures](src/test/java/dev/toolcall/compat/StreamFixtures.java)。每周一或手动运行时还会只读比对两个上游的选定文件，更新方法见[样本维护说明](docs/community-tests.md#持续回归)。
+- `mvn test` 默认运行切分、异常、协议冲突、隐私测试和 [424 条固定回归，含原有 361 条和 Seed-OSS 63 条](docs/community-tests.md)。单跑社区用例可用 `mvn -Dtest=CommunityCorpusTest,BellwetherTest,SeedCorpusTest test`。样本保存在测试资源目录，不需要模型密钥，也不进入运行 JAR。
+- [持续回归](.github/workflows/regression.yml)执行 `mvn verify` 和 `python3 scripts/check_regression.py --all`，按完整类名核对含子包的测试套件与三组语料，检查协议和参数校验的依赖方向。用 `python3 -B -m unittest discover -s tests -v` 单独验证检查脚本。用例之间不互相导入，共用的事件与终态消息放在测试包内的 [StreamFixtures](src/test/java/dev/toolcall/compat/StreamFixtures.java)。每周一或手动运行时还会只读比对两个上游的选定文件，更新方法见[样本维护说明](docs/community-tests.md#持续回归)。
 
 ## 可选的 DeepSeek 双轮示例
 
@@ -208,16 +218,19 @@ DispatchChecks.checkObjects(validatedArguments, "/order/id", orderIds);
 
 ## 旧调用方回归
 
-在 JDK 21 上使用含 0.4.0 历史的 Git 检出目录。先分别构建固定基线、当前版本和各自的运行时类路径，再执行[兼容检查](scripts/check_upgrade.py)。
+在 JDK 21 上使用含 0.4.0 和 0.4.1 历史的 Git 检出目录。先分别构建固定基线、当前版本和各自的运行时类路径，再执行[兼容检查](scripts/check_upgrade.py)。
 
 ~~~sh
-previous=$(mktemp -d)
-git archive afad2dc1b7240726b1515e2b247b3f18d8931efe | tar -x -C "$previous"
 classpath=org.apache.maven.plugins:maven-dependency-plugin:3.11.0:build-classpath
-mvn -B -ntp -f "$previous/pom.xml" package -DskipTests "$classpath" -Dmdep.outputFile=target/classpath.txt -DincludeScope=runtime
 mvn -B -ntp verify "$classpath" -Dmdep.outputFile=target/classpath.txt -DincludeScope=runtime
 python3 scripts/check_regression.py --all
-python3 scripts/check_upgrade.py "$previous"
+python3 -B -m unittest discover -s tests -v
+for revision in afad2dc1b7240726b1515e2b247b3f18d8931efe 67f3ec81bb0df18e91b9052fd97a18b8cc89ecca; do
+  previous=$(mktemp -d)
+  git archive "$revision" | tar -x -C "$previous"
+  mvn -B -ntp -f "$previous/pom.xml" package -DskipTests "$classpath" -Dmdep.outputFile=target/classpath.txt -DincludeScope=runtime
+  python3 scripts/check_upgrade.py "$previous"
+done
 ~~~
 
-旧版 ReadStream、GuardedFallback 和派发示例只编译一次。两个独立 JVM 类路径分别执行原生调用、需复核候选、备用模型阻断与严格参数校验，包括编号前导零和小数精度。全程使用固定样本，未连接模型。[持续集成](.github/workflows/regression.yml)同时运行测试套件和上述兼容检查。
+每个基线各编译一次旧版 ReadStream、GuardedFallback 和派发示例。两个独立 JVM 类路径分别执行原生调用、需复核候选、备用模型阻断与严格参数校验，包括编号前导零、小数精度和异常序列化标识。全程使用固定样本，未连接模型。[持续集成](.github/workflows/regression.yml)同时运行测试套件和上述兼容检查。

@@ -3,11 +3,15 @@ import dev.toolcall.compat.ArgumentChecks;
 import dev.toolcall.compat.DispatchChecks;
 import dev.toolcall.compat.ToolCallStream;
 
+import java.io.ObjectStreamClass;
 import java.util.Map;
 
 /** 只用旧版公开 API 编译。替换运行时 JAR 后，合法输入和拒绝原因都必须保持一致。 */
 public class DispatchConsumer {
     public static void main(String[] args) throws Exception {
+        // 用旧调用方同时核对异常的序列化标识，单看公开方法签名无法发现它的变化。
+        long serialId = ObjectStreamClass.lookup(ToolCallStream.Failure.class).getSerialVersionUID();
+        if (serialId != -7316810118993127258L) throw new AssertionError("Failure 序列化标识变化");
         var mapper = new ObjectMapper();
         var schema = mapper.readTree("""
                 {"type":"object","required":["id","amount"],"additionalProperties":false,

@@ -1,6 +1,6 @@
 # 工具标记误入正文的社区回归
 
-运行 `mvn test` 会自动执行 [CanIToolCall](../src/test/java/dev/toolcall/compat/CommunityCorpusTest.java) 和 [Bellwether](../src/test/java/dev/toolcall/compat/BellwetherTest.java)。单独回放两组使用 `mvn -Dtest=CommunityCorpusTest,BellwetherTest test`。合计 361 条固定记录，均在本地执行。首次构建仍需准备 Maven 依赖。日常回放不依赖 Python、网络、模型密钥或上游推理引擎。
+运行 `mvn test` 会自动执行 [CanIToolCall](../src/test/java/dev/toolcall/compat/CommunityCorpusTest.java)、[Bellwether](../src/test/java/dev/toolcall/compat/BellwetherTest.java) 和 [Seed-OSS](../src/test/java/dev/toolcall/compat/SeedCorpusTest.java)。单独回放三组使用 `mvn -Dtest=CommunityCorpusTest,BellwetherTest,SeedCorpusTest test`。合计 424 条固定记录，均在本地执行。首次构建仍需准备 Maven 依赖。日常回放不依赖 Python、网络、模型密钥或上游推理引擎。
 
 ## CanIToolCall 的 255 条正文回放
 
@@ -42,6 +42,12 @@
 
 这些计数验证固定数据上的协议边界。上游参考消息、厂商线上失败率、业务授权和执行结果应分别判断。
 
+## Seed-OSS 的 63 条回放
+
+2026-12-29 新增。[数据来源、许可与复现方式](../src/test/resources/seed/README.md)列明两个上游固定提交。CanIToolCall 的 Seed 目录 30 条，按整段和逐码点回放。Bellwether 的 Seed 目录 33 条，覆盖 1,446 个切分计划。两组共 1,506 个计划，分别检查兼容和严格模式。Chat 显式拆分开头的 Seed 推理段，Responses 只向正文通道投放可见部分。1 条未闭合推理的样本只做 Chat 的两个切法和两种模式，合计 6,020 次回放。
+
+兼容模式预期 45 条为候选、12 条为正文、5 条工具标记残缺、1 条推理未完成。核对候选工具顺序、55 笔调用的 92 个原始参数值和可见输出。严格模式检查第一个标记完整成立的事件以及该事件前所有已交付文字。参考语料是模板渲染和引擎测试，不能等同于豆包在线调用。托管模型的字段与社区案例由[方舟专项](doubao.md)另行验证。
+
 ## 补充对照
 
 2026-12-20 在本地重放 [MiniMax 已公开的 50 份结果文件](https://github.com/MiniMax-AI/MiniMax-Provider-Verifier/tree/545d0a92ff78f0764df0dc9042c0baa10130ce9e/output-dir) 共 5,100 条响应。固定启用 `separateLeadingThink()`，对照完整 JSON 与重建 SSE。默认兼容和默认严格的结果分类均与 0.3.0 相同。在 896 条不包含原生调用的响应中，显式讲解选项恢复了 18 条包含代码或公式的回复，另 877 条仍为普通正文，1 条长度中断仍被拒绝。其余 4,204 条包含原生调用，讲解选项全部拒绝。重建 SSE 不代表厂商的实际网络时序。
@@ -52,9 +58,9 @@
 
 ## 持续回归
 
-[GitHub Actions](../.github/workflows/regression.yml) 在推送、拉取请求、手动运行和每周一北京时间 09:17 的计划任务中执行 `mvn --batch-mode --no-transfer-progress verify`。随后用 [check_regression.py](../scripts/check_regression.py) 核对 Surefire 报告和固定语料。可在本地用 `mvn verify && python3 scripts/check_regression.py --all` 复现。检查覆盖每个测试类的报告、用例重复、跳过和失败，另核对两组语料的固定数量及关键套件的最低执行数量。单跑两个社区套件时可省略 `--all`。
+[GitHub Actions](../.github/workflows/regression.yml) 在推送、拉取请求、手动运行和每周一北京时间 09:17 的计划任务中执行 `mvn --batch-mode --no-transfer-progress verify`。随后用 [check_regression.py](../scripts/check_regression.py) 核对 Surefire 报告和固定语料。可在本地用 `mvn verify && python3 scripts/check_regression.py --all` 复现。检查递归扫描 `src/test/java` 下的 `*Test.java`，按含包名的完整类名逐份核对报告，检查重复、跳过、失败、三组语料的固定数量和现有套件最低执行数量。新增套件会自动发现，移动已登记套件时同步更新脚本中的类名。省略 `--all` 时仍只检查原有两个套件。Seed 独立投影在 `--all` 中检查，升级时手动校对固定版本，不随下述上游任务自动改写。
 
-Chat 与 Responses 的共享合成事件、终态和正文分片助手统一放在包内测试夹具 [StreamFixtures](../src/test/java/dev/toolcall/compat/StreamFixtures.java)。测试类不互相导入，夹具不进入运行 JAR。
+Chat 与 Responses 的共享合成事件、终态和正文分片助手统一放在包内测试夹具 [StreamFixtures](../src/test/java/dev/toolcall/compat/StreamFixtures.java)。测试类不互相导入，夹具不进入运行 JAR。脚本用 `jdeps` 检查编译后的依赖，保留包名并把内部类归到各自顶层类。执行 `python3 -B -m unittest discover -s tests -v` 可独立验证[检查脚本的反例](../tests/test_regression.py)。
 
 计划任务和手动运行还会单独对照上游 `main`。下载[上游分支压缩包](https://codeload.github.com/redd34/canitoolcall/tar.gz/refs/heads/main)后，可运行 `python3 scripts/import_canitoolcall.py --check /路径/canitoolcall-main.tar.gz`。此操作只读四个目录中用于回放的字段、来源和许可声明，既不执行上游代码，也不改写测试资源。其他目录、新模型族和不影响回放的字段不在检查范围内。
 

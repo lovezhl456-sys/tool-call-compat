@@ -44,8 +44,8 @@ def check_programs(classes, examples, classpath):
 def main(previous):
     base_version, before = runtime(previous)
     current_version, after = runtime(ROOT)
-    if base_version != '0.4.0' or current_version == base_version:
-        raise SystemExit('基线须为 0.4.0，待交付的 JAR 须使用独立版本')
+    if base_version not in ('0.4.0', '0.4.1', '0.4.2') or current_version == base_version:
+        raise SystemExit('基线须为 0.4.0、0.4.1 或 0.4.2，待交付的 JAR 须使用独立版本')
     examples = previous / 'examples'
     with tempfile.TemporaryDirectory() as directory:
         classes = Path(directory)

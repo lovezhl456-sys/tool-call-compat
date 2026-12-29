@@ -97,11 +97,16 @@ class ProtocolTest {
             assertThrows(Failure.class, () -> session(start, conflict));
         }
         for (String invalid : List.of(
-                frame(part(0, "a", "echo", "{}"), part(1, "a", "echo", "{}")),
                 frame(part(1, "a", "echo", "{}")), frame(part(0, "", "echo", "{}")),
                 frame(part(0, "a", null, "{}")), frame(part(0, "a", "unregistered", "{}")))) {
             assertThrows(Failure.class, () -> nativeResult(invalid));
         }
+    }
+
+    @Test
+    void duplicateNativeIdHasItsOwnFailureCode() {
+        var duplicate = frame(part(0, "a", "echo", "{}"), part(1, "a", "echo", "{}"));
+        assertEquals(Code.BAD_ID, assertThrows(Failure.class, () -> nativeResult(duplicate)).code());
     }
 
     @Test
@@ -138,7 +143,8 @@ class ProtocolTest {
         assertThrows(Failure.class, () -> session("[DONE]"));
         assertThrows(Failure.class, () -> session(TOOLS, "[DONE]").finish());
         assertThrows(Failure.class, () -> session(STOP, "[DONE]", delta("late")));
-        assertThrows(Failure.class, () -> session(STOP.replace("\"stop\"", "\"length\"")));
+        var truncated = STOP.replace("stop", "length");
+        assertEquals(Code.FINISH_REASON, assertThrows(Failure.class, () -> session(truncated)).code());
         assertThrows(Failure.class, () -> session("{\"error\":{\"message\":\"x\"}}"));
         assertThrows(Failure.class, () -> session("{\"choices\":[{\"delta\":{\"refusal\":\"no\"}}]}"));
         assertThrows(Failure.class, () -> session("{\"choices\":[],\"choices\":[]}"));

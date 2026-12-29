@@ -130,6 +130,19 @@ class DispatchSchemaTest {
     }
 
     @Test
+    void inspectionAndMatchingShareOneBudgetPerRequest() {
+        var rules = schema("""
+                {"properties":{"a":{"type":"array","items":true}}}
+                """);
+        // 定义预检 3 次，匹配根、字段和数组再用 3 次。每项遍历和检查各用 1 次。
+        String prefix = "{\"a\":[" + "0,".repeat(32_764);
+        validateForDispatch(prefix + "0]}", rules);
+        assertEquals(Code.LIMIT, assertThrows(Failure.class,
+                () -> validateForDispatch(prefix + "0,0]}", rules)).code());
+        validateForDispatch("{\"a\":[0]}", rules);
+    }
+
+    @Test
     void patternsAreBoundedAndAnchored() {
         var schema = schema("""
                 {"properties":{"time":{"pattern":"^(?:[01]\\\\d|2[0-3]):[0-5]\\\\d$"},

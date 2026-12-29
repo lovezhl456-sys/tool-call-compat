@@ -9,23 +9,20 @@ import java.util.Map;
 import java.util.TreeMap;
 
 import static dev.toolcall.compat.ToolCallStream.*;
+import static dev.toolcall.compat.ToolCallStream.Failure.fail;
 
 /** 只接受一次选择（n=1）。choice.index 与 tool_calls[].index 是两套独立编号。 */
-final class ChatFrames implements Frames {
-    private final ToolCallStream stream;
+final class ChatFrames implements ProtocolFrames {
+    private final CallContext context;
+    final ChatContent content;
     private final Map<Integer, PartialCall> callsByIndex = new TreeMap<>();
     private final ObjectNode response = Json.obj();
-    private final StringBuilder reasoning = new StringBuilder();
-    private boolean hasReasoning;
-    private static final String OPEN = "<think>", CLOSE = "</think>";
-    private StringBuilder leading;
-    private boolean inlineReasoning;
-    private boolean allowParts;
     private boolean done;
     private String finishReason;
 
-    ChatFrames(ToolCallStream stream) {
-        this.stream = stream;
+    ChatFrames(CallContext context, ContentFilter content) {
+        this.context = context;
+        this.content = new ChatContent(content);
     }
 
     @Override
@@ -47,67 +44,8 @@ final class ChatFrames implements Frames {
 
         var delta = choice.path("delta");
         checkMessage(delta);
-        readContent(delta);
+        content.accept(delta);
         if (delta.hasNonNull("tool_calls")) appendCalls(delta.get("tool_calls"));
-    }
-
-    void separateLeadingThink() {
-        leading = new StringBuilder();
-    }
-
-    void allowParts() {
-        allowParts = true;
-    }
-
-    // 只检查绝对开头。跨片寻找结束符时从上次末尾的重叠区开始，不反复扫描长推理段。
-    private String visiblePart(String piece) {
-        if (leading == null) return piece;
-        int previous = leading.length();
-        leading.append(piece);
-        if (leading.length() < OPEN.length() && OPEN.startsWith(leading.toString())) return "";
-        String visible;
-        if (leading.indexOf(OPEN, 0) == 0) {
-            int close = leading.indexOf(CLOSE, Math.max(OPEN.length(), previous - CLOSE.length() + 1));
-            if (close < 0) return "";
-            int nested = leading.indexOf(OPEN, OPEN.length());
-            if (!reasoning.isEmpty() || nested >= 0 && nested < close) throw fail(Code.CONFLICT);
-            inlineReasoning = hasReasoning = true;
-            reasoning.append(leading, OPEN.length(), close);
-            visible = leading.substring(close + CLOSE.length());
-        } else {
-            visible = leading.toString();
-        }
-        leading = null;
-        return visible;
-    }
-
-    // 有些会话把显式的 think 与 text 部件放在同一数组。只将 text 交给原正文状态机，
-    // 跨部件的工具前缀仍在同一个实例中判定，未知部件及冲突的推理来源拒绝合并。
-    private void readContent(JsonNode message) {
-        String thought = Json.optional(message, "reasoning_content");
-        String visible;
-        if (allowParts && message.path("content").isArray()) {
-            var text = new StringBuilder();
-            var hidden = new StringBuilder();
-            for (var part : message.get("content")) {
-                switch (Json.required(part, "type")) {
-                    case "text" -> text.append(Json.required(part, "text"));
-                    case "think" -> hidden.append(Json.required(part, "think"));
-                    case "refusal" -> throw fail(Code.REFUSAL);
-                    default -> throw fail(Code.PROTOCOL);
-                }
-            }
-            if (!hidden.isEmpty()) thought = Json.consistent(thought, hidden.toString());
-            visible = text.toString();
-        } else {
-            visible = Json.optional(message, "content");
-        }
-        if (thought != null) {
-            if (inlineReasoning && !thought.isEmpty()) throw fail(Code.CONFLICT);
-            hasReasoning = true;
-            reasoning.append(thought);
-        }
-        if (visible != null && !visible.isEmpty()) stream.text(visiblePart(visible));
     }
 
     private void mergeMetadata(ObjectNode event) {
@@ -124,9 +62,9 @@ final class ChatFrames implements Frames {
         var indices = fragments.size() > 1 ? new HashSet<Integer>() : null;
         for (JsonNode fragment : fragments) {
             int index = resolveIndex(fragment, fragments.size());
-            if (index >= stream.limits.maxCalls()) throw fail(Code.LIMIT);
+            if (index >= context.limits.maxCalls()) throw fail(Code.LIMIT);
             // 跨事件续写同一调用很常见。同一事件内重复槽位时保留原合并结果，另行提示宿主。
-            if (indices != null && !indices.add(index)) stream.notices.add(Notice.DUPLICATE_DELTA_INDEX);
+            if (indices != null && !indices.add(index)) context.note(Notice.DUPLICATE_DELTA_INDEX);
             callsByIndex.computeIfAbsent(index, ignored -> new PartialCall()).append(fragment);
         }
     }
@@ -134,7 +72,7 @@ final class ChatFrames implements Frames {
     private int resolveIndex(JsonNode fragment, int count) {
         if (fragment.hasNonNull("index")) return Json.index(fragment, "index");
 
-        stream.notices.add(Notice.IMPLICIT_INDEX);
+        context.note(Notice.IMPLICIT_INDEX);
         String id = Json.optional(fragment, "id");
         if (id != null && !id.isEmpty()) {
             for (var entry : callsByIndex.entrySet()) {
@@ -150,7 +88,7 @@ final class ChatFrames implements Frames {
 
     private final class PartialCall {
         private String id;
-        private String name;
+        private final ChatToolName name = new ChatToolName(context.tools);
         private final StringBuilder arguments = new StringBuilder();
 
         void append(JsonNode fragment) {
@@ -160,36 +98,21 @@ final class ChatFrames implements Frames {
             }
 
             String nextId = Json.optional(fragment, "id");
-            if (nextId != null && nextId.isEmpty()) stream.notices.add(Notice.EMPTY_DELTA_ID);
+            if (nextId != null && nextId.isEmpty()) context.note(Notice.EMPTY_DELTA_ID);
             id = Json.consistent(id, nextId);
             if (!fragment.hasNonNull("function")) return;
 
             JsonNode function = fragment.get("function");
             if (!function.isObject()) throw fail(Code.PROTOCOL);
-            mergeName(Json.optional(function, "name"));
+            name.append(Json.optional(function, "name"));
             String delta = Json.optional(function, "arguments");
             if (delta != null) arguments.append(delta);
-            if (arguments.length() > stream.limits.maxFragmentChars()) throw fail(Code.LIMIT);
-        }
-
-        private void mergeName(String next) {
-            if (next == null || next.isEmpty() || next.equals(name)) return;
-            if (name == null) {
-                name = next;
-                return;
-            }
-
-            // 兼容分片名称。已命中完整名称后，即使另一个工具以此开头也不能换名。
-            String combined = name + next;
-            if (stream.tools.contains(name) || stream.tools.stream().noneMatch(n -> n.startsWith(combined))) {
-                throw fail(Code.CONFLICT);
-            }
-            name = combined;
+            if (arguments.length() > context.limits.maxFragmentChars()) throw fail(Code.LIMIT);
         }
 
         ObjectNode asNode() {
             ObjectNode node = Json.obj().put("id", id).put("type", "function");
-            node.putObject("function").put("name", name).put("arguments", arguments.toString());
+            node.putObject("function").put("name", name.finish()).put("arguments", arguments.toString());
             return node;
         }
     }
@@ -232,21 +155,12 @@ final class ChatFrames implements Frames {
 
         if ("tool_calls".equals(reason) && calls.isEmpty()) throw fail(Code.INCOMPLETE);
         if ("stop".equals(reason) && !calls.isEmpty()) {
-            stream.notices.add(Notice.STOP_WITH_CALLS);
+            context.note(Notice.STOP_WITH_CALLS);
             choice.put("finish_reason", "tool_calls");
         }
 
-        if (!streamed) readContent(message);
-        if (leading != null && !leading.isEmpty()) {
-            if (leading.length() >= OPEN.length()) throw fail(Code.INCOMPLETE);
-            stream.text(leading.toString());
-        }
-        if (hasReasoning) {
-            String hidden = reasoning.toString();
-            Json.checkUnicode(hidden);
-            message.put("reasoning_content", hidden);
-        }
-        String text = stream.finishText();
+        if (!streamed) content.accept(message);
+        String text = content.finish(message);
         if (text.isEmpty() && !calls.isEmpty()) message.putNull("content");
         else message.put("content", text);
         message.put("role", "assistant");
@@ -259,7 +173,7 @@ final class ChatFrames implements Frames {
         for (var item : array) {
             if (!"function".equals(item.path("type").textValue())) throw fail(Code.PROTOCOL);
             var function = item.path("function");
-            stream.addNativeCall(calls, item.get("id"), function.get("name"), function.get("arguments"));
+            context.addNativeCall(calls, item.get("id"), function.get("name"), function.get("arguments"));
         }
     }
 

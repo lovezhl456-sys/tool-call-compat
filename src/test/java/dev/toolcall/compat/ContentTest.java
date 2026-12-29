@@ -57,6 +57,7 @@ class ContentTest {
             var baseline = pieces(raw);
             assertEquals("中文。🙂\n继续。", baseline.text());
             assertEquals(Kind.REVIEW, baseline.kind());
+            assertTrue(baseline.notices().contains(Notice.TEXT_CANDIDATE));
             assertEquals("甲", firstArgument(baseline));
             assertTrue(baseline.calls().isEmpty());
             for (int i = 0; i <= raw.length(); i++) {

@@ -25,22 +25,26 @@ jobs:
           distribution: temurin
           java-version: '21'
           cache: maven
-      - name: 运行兼容模式、严格模式与两个社区语料集的回归
+      - name: 运行兼容模式、严格模式与三组固定语料的回归
         run: >-
           mvn --batch-mode --no-transfer-progress verify
           org.apache.maven.plugins:maven-dependency-plugin:3.11.0:build-classpath
           -Dmdep.outputFile=target/classpath.txt -DincludeScope=runtime
+      - name: 验证报告发现、同名类及依赖检查
+        run: python3 -B -m unittest discover -s tests -v
       - name: 确认社区样本、派发校验与严格模式回归均已执行
         run: python3 scripts/check_regression.py --all
 
       - name: 验证旧调用方不重新编译即可升级
         shell: bash
         run: |
-          previous="$RUNNER_TEMP/tool-call-0.4.0"
-          mkdir "$previous"
-          git archive afad2dc1b7240726b1515e2b247b3f18d8931efe | tar -x -C "$previous"
-          mvn -B -ntp -f "$previous/pom.xml" package -DskipTests org.apache.maven.plugins:maven-dependency-plugin:3.11.0:build-classpath -Dmdep.outputFile=target/classpath.txt -DincludeScope=runtime
-          python3 scripts/check_upgrade.py "$previous"
+          for revision in afad2dc1b7240726b1515e2b247b3f18d8931efe 67f3ec81bb0df18e91b9052fd97a18b8cc89ecca; do
+            previous="$RUNNER_TEMP/tool-call-$revision"
+            mkdir "$previous"
+            git archive "$revision" | tar -x -C "$previous"
+            mvn -B -ntp -f "$previous/pom.xml" package -DskipTests org.apache.maven.plugins:maven-dependency-plugin:3.11.0:build-classpath -Dmdep.outputFile=target/classpath.txt -DincludeScope=runtime
+            python3 scripts/check_upgrade.py "$previous"
+          done
 
   upstream:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'

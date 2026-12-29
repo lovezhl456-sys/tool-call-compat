@@ -65,13 +65,30 @@ flowchart LR
 6. 通过协议终态后，正文候选与原生调用一一核对。能对应的镜像只保留原生派发路径。额外或不一致的候选阻断整轮。没有原生调用时，只返回 `REVIEW`。异常标记和未闭合结构不会变成一次成功的空答复。
 7. 宿主先检查整批参数再调用任何业务服务。[ArgumentChecks](../src/main/java/dev/toolcall/compat/ArgumentChecks.java) 提供常见结构约束。实际执行必须再核对用户权限、工具作用域、完整参数规则、业务幂等和操作结果。一个合法 JSON 对象可能是示例、历史回显或未获授权的操作。
 
+### Chat 工具名的重复片段
+
+0.4.2 起，[ChatToolName](../src/main/java/dev/toolcall/compat/ChatToolName.java) 按每个调用序号独立拼接名称。空片段不改变名称。完整工具名可以原样重发，如果两次连起来也恰好是另一个已登记工具，则报 `CONFLICT`。完整名称后禁止追加其他片段换名。
+
+名称尚未完整时，相同片段可能是合法增量，也可能是重发。先保留增量，同时记录较短的重发解释，最后核对它是否也命中已登记名称。若只有删除片段才能得到已登记工具，不能据此缩短名称。任何冲突都会停止本次尝试。
+
+| 名称片段 | 本轮工具 | 结果 |
+|---|---|---|
+| `re` + `re` + `ad` | `reread` | `NATIVE`，名称为 `reread` |
+| `re` + `re` + `ad` | `read`、`reread` | `CONFLICT`，两种解释均合法 |
+| `re` + `re` + `ad` | `read` | `CONFLICT`，增量拼接已无法命中 |
+| `read` + `read` | `read`、`reread` | 完整名重发，保留一笔 `read` |
+
 ## 读代码时先看三个边界
 
 - `ToolCallStream` 管理 `NEW → STREAMING → CLOSED`。直接传入完整 JSON 时从 `NEW` 进入 `CLOSED`。协议结束和流读取失败都会关闭实例，下一轮重新创建。
 - `ContentFilter` 的 `cursor` 是原文里下一个待检查的位置，`pendingStart` 是还没有决定去留的区间起点。`emitted` 只在清理后的正文中计数。某一片以 `你好<to` 结束时，先回调“你好”，只把 `<to` 留给下一片判断。
 - `ChatFrames` 按原生工具索引组装调用，`ResponseItem` 把同一输出项的声明、增量和快照放在一起核对。正文解析只会产生候选，最终由 `ToolCallStream.classify` 决定是否有冲突或镜像。
 
-## 三家的异常和证据
+## 豆包与 Seed 的异常和证据
+
+见[两种协议、Seed XML 与来源](doubao.md)。[ChatContent](../src/main/java/dev/toolcall/compat/ChatContent.java)分离正文、推理和密文。Responses 按同一输出项核对密文快照，不能跨项拼接。Seed XML 复用既有扫描与捕获流程，不使用独立的正文正则替换。
+
+## Qwen、DeepSeek 和 OpenAI 的异常和证据
 
 | 来源与证据层次 | 可以确认的现象 | 本项目处理 |
 |---|---|---|
@@ -121,9 +138,9 @@ lookup({"id":"0007"})
 
 ## 派发前校验的边界
 
-`ArgumentChecks` 保留三个公开入口，基础模式负责自己的递归。增强模式委托 `DispatchSchema` 解析引用、分支和复杂容器。二者共用包内的 [ValueConstraints](../src/main/java/dev/toolcall/compat/ValueConstraints.java) 检查当前值，保持原先两种模式对嵌套数值相等性的处理。共享约束不能反向调用任一入口，增强模式也不能依赖基础入口。执行 `mvn verify` 后运行 `python3 scripts/check_regression.py --all`，用 JDK 的 `jdeps` 核对编译后的依赖。
+`ArgumentChecks` 保留三个公开入口，基础模式负责自己的递归。增强模式先由 [SchemaDefinition](../src/main/java/dev/toolcall/compat/SchemaDefinition.java) 预检全部分支、登记引用并编译正则，再由 [DispatchSchema](../src/main/java/dev/toolcall/compat/DispatchSchema.java) 按值处理组合条件、对象、数组和数值。预检和实际匹配消耗同一次校验的预算。二者共用包内的 [ValueConstraints](../src/main/java/dev/toolcall/compat/ValueConstraints.java) 检查当前值，保持原先两种模式对嵌套数值相等性的处理。共享约束不能反向调用任一入口，增强模式也不能依赖基础入口。执行 `mvn verify` 后运行 `python3 scripts/check_regression.py --all`，用 JDK 的 `jdeps` 核对编译后的依赖。
 
-2026-12-20 更新。默认 `ArgumentChecks.validate` 继续处理常用结构约束。需要在本地排除未知约束时，使用 [DispatchSchema](../src/main/java/dev/toolcall/compat/DispatchSchema.java) 支持的两个增强入口。它们只对一份可信的工具定义工作，不下载外部文档，也不执行工具。
+2026-12-20 更新。默认 `ArgumentChecks.validate` 继续处理常用结构约束。需要在本地排除未知约束时，先用 [ArgumentChecks.checkDispatchSchema](../src/main/java/dev/toolcall/compat/ArgumentChecks.java) 检查工具定义，再用 `validateForDispatch` 验证本次参数。它们只对一份可信的工具定义工作，不下载外部文档，也不执行工具。
 
 | 约束 | 增强入口的处理 |
 |---|---|
@@ -151,6 +168,7 @@ lookup({"id":"0007"})
 - [FencedExamplesTest](../src/test/java/dev/toolcall/compat/FencedExamplesTest.java) 检查讲解选项、完整围栏、单切点、原生混合、失败时零回调及旧模式。
 - [GuardedTest](../src/test/java/dev/toolcall/compat/GuardedTest.java) 覆盖命中事件时点、同片尾句、跨片及跨内容块标记、GLM 残片、嵌套 JSON、空工具集、流所有权和错误分类。
 - [ContentTest](../src/test/java/dev/toolcall/compat/ContentTest.java) 对 12 种格式逐个位置拆成两片，另做逐 UTF-16 单元切分。还包括普通文本、重叠前缀、文档示例、闭合符字面量和残片。
+- [ToolNameTest](../src/test/java/dev/toolcall/compat/chat/ToolNameTest.java) 从两个流式入口验证两种策略，覆盖相同前缀、完整重发、名称歧义、未登记工具和单一名称的全部切法。
 - [ProtocolTest](../src/test/java/dev/toolcall/compat/ProtocolTest.java) 覆盖多路调用、终态、SSE 任意字节边界、严格 JSON、资源限制、并发隔离和独立复核。
 - [ResponsesTest](../src/test/java/dev/toolcall/compat/ResponsesTest.java) 覆盖参数 done 缺名、快照改写、拒绝、推理项续传及回填 ID。
 - [PrivacyTest](../src/test/java/dev/toolcall/compat/PrivacyTest.java) 覆盖异常堆栈、对象摘要、正文回调和续传数据之间的边界。
